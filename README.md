@@ -7,23 +7,25 @@ A Telegram bot that reminds **Ilham** and **Nia** to check in for attendance on 
 - At **16:30 WIB**, the bot sends a reminder to the group with Ilham, Nia, and the bot.
 - After that it checks every **30 minutes** — 17:00, 17:30, 18:00, 18:30, 19:00, 19:30, 20:00, 20:30, and finally **21:00 WIB**.
 - At every check, a reminder is sent if anyone is still pending. Someone who replied is no longer named in the reminder; someone who has not replied keeps getting reminded at every slot.
-- Once both have replied, the next check sends a short thank-you message and the bot stops until the next weekday. The thank-you is sent only once per day.
+- Once both have replied, the next check sends a warm thank-you message and the bot stops until the next weekday. The thank-you is sent only once per day.
+- Message wording is chosen randomly once per day (deterministic by date) from a large pool of English, Indonesian, and Arabic variants, so reminders stay fresh.
 - Runs **Monday to Friday** only. State resets automatically at 16:30 WIB each day.
 
-Example follow-up message when Nia has not replied:
+Example follow-up message when Nia has not replied (varies by day/language):
 
 ```
-⏰ Attendance reminder
+⏰ Just a little nudge
 
-Still no reply from: Nia.
-Have you checked in? Reply in the group ✅
+Still waiting to hear from: Nia.
+No worries — just send a quick reply here when you’re ready ✅
 ```
 
-Message sent once both have replied:
+Example thank-you message (varies by day/language):
 
 ```
-✅ Both check-ins confirmed.
-Thank you, Ilham and Nia — have a productive day.
+✅ All checked in!
+
+Thank you, Ilham and Nia — really appreciate you both. Have a lovely rest of your day!
 ```
 
 ## Files
