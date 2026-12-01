@@ -5,9 +5,10 @@ Instructions for agents working on this repository.
 ## Project
 
 `hadirIn` is a Telegram attendance reminder bot for Ilham and Nia. It sends a
-reminder at 16:30 WIB on weekdays, then escalates hourly until 21:00 WIB only
-to people who have not replied in the group. Once both have replied, it sends
-one thank-you message and stops for the day.
+reminder at 16:30 WIB on weekdays, then checks every 30 minutes until 21:00 WIB
+and reminds only people who have not replied in the group. Once both have
+replied, it sends one warm thank-you message and stops for the day. Notification
+messages rotate daily across English, Indonesian, and Arabic variants.
 
 ## Active files
 
@@ -19,7 +20,7 @@ one thank-you message and stops for the day.
 
 ## Rules
 
-1. Keep all code, comments, filenames, messages, and documentation in English.
+1. Keep all code, comments, filenames, and documentation in English. Notification messages sent to Telegram may be multilingual (English, Indonesian, Arabic) and should stay warm, clear, and respectful.
 2. Never put tokens, chat IDs, or Telegram user IDs in README or any tracked
    file. Secrets belong only in `.env` (local, gitignored) and GitHub Secrets.
 3. Never commit `.env`.
