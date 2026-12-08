@@ -10,6 +10,7 @@ A Telegram bot that reminds **Ilham** and **Nia** to check in for attendance on 
 - Once both have replied, the next check sends a warm thank-you message and the bot stops until the next weekday. The thank-you is sent only once per day.
 - Message wording is chosen randomly once per day (deterministic by date) from a large pool of English, Indonesian, and Arabic variants, so reminders stay fresh.
 - Runs **Monday to Friday** only. State resets automatically at 16:30 WIB each day.
+- Indonesian **national holidays** and **joint leave days** (cuti bersama) are skipped completely: no reminder, no thank-you, and no state change.
 
 Example follow-up message when Nia has not replied (varies by day/language):
 
@@ -33,10 +34,25 @@ Thank you, Ilham and Nia — really appreciate you both. Have a lovely rest of y
 | File | Purpose |
 | --- | --- |
 | `attendance_bot.py` | Main logic: read updates, match user IDs, send reminders, save state. |
+| `holidays.json` | Indonesian national holidays and joint leave dates. The bot skips these dates. |
 | `state.json` | Created automatically in the repo. Stores the date, Telegram offset, who replied, the last send slot, and whether the thank-you was sent. Contains no tokens. |
 | `.github/workflows/reminder.yml` | GitHub Actions schedule. |
 | `simple_reminder_bot.py` | Legacy one-shot version (single 16:30 reminder, no escalation). |
 | `AGENTS.md` | Instructions for coding agents working on this repository. |
+
+## Holidays
+
+`holidays.json` follows the official **SKB 3 Menteri** calendar and currently
+covers 2026 and 2027. It includes both national holidays and joint leave
+(cuti bersama).
+
+When the bot starts, it checks the current date in `Asia/Jakarta`. If the date
+is listed, it logs the holiday and exits before reading state, fetching
+Telegram updates, or sending anything.
+
+Update the file once a year when the next SKB is published. If the file is
+missing or invalid, the bot logs a warning and continues normally instead of
+silently stopping.
 
 ## Schedule
 
