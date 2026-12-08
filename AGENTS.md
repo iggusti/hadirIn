@@ -6,8 +6,9 @@ Instructions for agents working on this repository.
 
 `hadirIn` is a Telegram attendance reminder bot for Ilham and Nia. It sends a
 reminder at 16:30 WIB on weekdays, then checks every 30 minutes until 21:00 WIB
-and reminds only people who have not replied in the group. Once both have
-replied, it sends one warm thank-you message and stops for the day. Notification
+and reminds only people who have not replied in the group. Once everyone
+expected that day has replied, it sends one warm thank-you message and stops for
+the day. On Nia's school-holiday dates, only Ilham is expected. Notification
 messages rotate daily across English, Indonesian, and Arabic variants.
 
 ## Active files
@@ -15,6 +16,8 @@ messages rotate daily across English, Indonesian, and Arabic variants.
 - `attendance_bot.py` — the active bot. Uses only the Python standard library.
 - `holidays.json` — Indonesian national holidays and joint leave dates. The bot
   skips these dates before touching state or Telegram.
+- `nia_off.json` — Nia's MAN 2 Kota Cilegon school-holiday date ranges. On these
+  dates only Ilham is expected, named, and thanked.
 - `simple_reminder_bot.py` — legacy one-shot version; do not use for new work.
 - `.github/workflows/reminder.yml` — GitHub Actions workflow.
 - `state.json` — runtime state, created/updated by the bot. Never edit by hand
@@ -46,6 +49,13 @@ messages rotate daily across English, Indonesian, and Arabic variants.
    `holidays.json` aligned with the official SKB 3 Menteri calendar and update
    it when the next year's SKB is published. If the file is missing or invalid,
    log a warning and continue normally (fail open).
+9. Nia's school holidays are tracked in `nia_off.json` as inclusive date ranges,
+   based on the Kanwil Kemenag Provinsi Banten madrasah Kaldik (currently
+   Keputusan Nomor 025/B/Tahun 2026). On those dates only Ilham is expected,
+   named, and thanked; Nia's replies may still be recorded but must not affect
+   pending or thank-you logic. Keep reading state, fetching updates, and sending
+   to the group. Do not treat a Nia-off date like a national holiday. If the file
+   is missing or invalid, log a warning and expect both people (fail open).
 
 ## Environment notes for this workspace
 
