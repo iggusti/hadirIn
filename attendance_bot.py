@@ -3,11 +3,13 @@
 Runs through GitHub Actions between 16:30 and 21:00 WIB, Monday to Friday.
 Indonesian national holidays and joint leave days are skipped. On Nia's
 school-holiday dates, only Ilham is expected and reminded.
-State (who replied, Telegram update offset, last send time) is stored in
+State (who replied, Telegram update offset, last send slot) is stored in
 state.json in the same repository.
 """
 
 import base64
+import copy
+from dataclasses import dataclass
 import datetime as dt
 import json
 import os
@@ -16,23 +18,25 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-WIB = ZoneInfo("Asia/Jakarta")
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHAT_ID = int(os.environ["CHAT_ID"])
-ILHAM_ID = int(os.environ["ILHAM_ID"])
-NIA_ID = int(os.environ["NIA_ID"])
-NIA_ID_2 = int(os.environ.get("NIA_ID_2", "0") or 0)
-GH_TOKEN = os.environ["GH_TOKEN"]
-REPO = os.environ["REPO"]
+try:
+    WIB = ZoneInfo("Asia/Jakarta")
+except ZoneInfoNotFoundError:
+    WIB = dt.timezone(dt.timedelta(hours=7), "WIB")
 
 STATE_FILE = "state.json"
 HOLIDAY_FILE = "holidays.json"
 NIA_OFF_FILE = "nia_off.json"
+
 START_HOUR, START_MINUTE = 16, 30
 END_HOUR, END_MINUTE = 21, 30  # final 21:00 slot, with grace for late triggers
 SLOT_SECONDS = 30 * 60  # at most one reminder per 30-minute slot
+WINDOW_EARLY_GRACE_SECONDS = 2 * 60  # accept triggers up to 2 min before 16:30
+SLOT_TOLERANCE_SECONDS = 2 * 60  # avoid skipping a slot on early cron jitter
+REPLY_EARLY_MINUTES = 30  # count replies starting from 16:00 WIB
+MAX_API_ATTEMPTS = 4
+RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
 
 FIRST_REMINDERS = [
     # English
@@ -181,32 +185,103 @@ THANK_YOU_SOLO_MESSAGES = [
 ]
 
 
+@dataclass(frozen=True)
+class Config:
+    """Runtime configuration loaded from environment variables."""
+
+    bot_token: str
+    chat_id: int
+    ilham_id: int
+    nia_id: int
+    nia_id_2: int
+    gh_token: str
+    repo: str
+    dry_run: bool = False
+    force: bool = False
+
+    @property
+    def people(self):
+        # Order matters: Ilham first, then Nia.
+        # Nia has two accounts; a reply from either one counts as a reply from Nia.
+        mapping = {self.ilham_id: "Ilham", self.nia_id: "Nia"}
+        if self.nia_id_2:
+            mapping[self.nia_id_2] = "Nia"
+        return mapping
+
+    @property
+    def all_people(self):
+        return list(dict.fromkeys(self.people.values()))
+
+
+def env_flag(name, env=None):
+    source = os.environ if env is None else env
+    return str(source.get(name, "")).strip().lower() in {"1", "true", "yes"}
+
+
+def load_dotenv(path=None):
+    """Populate os.environ from a local .env file without overriding existing vars."""
+    dotenv_path = path or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), ".env"
+    )
+    try:
+        with open(dotenv_path, encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
+
+
+def load_config(env=None):
+    """Build Config from environment variables (loading .env when using os.environ)."""
+    if env is None:
+        load_dotenv()
+        env = os.environ
+    return Config(
+        bot_token=env["BOT_TOKEN"],
+        chat_id=int(env["CHAT_ID"]),
+        ilham_id=int(env["ILHAM_ID"]),
+        nia_id=int(env["NIA_ID"]),
+        nia_id_2=int(env.get("NIA_ID_2", "0") or 0),
+        gh_token=env["GH_TOKEN"],
+        repo=env["REPO"],
+        dry_run=env_flag("DRY_RUN", env),
+        force=env_flag("FORCE", env),
+    )
+
+
 def daily_pick(options, today, purpose):
     """Pick one message variant deterministically for the given day."""
     return random.Random(f"{today}:{purpose}").choice(options)
 
 
-def env_flag(name):
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
+def pick_followup(options, last_idx=None, rng=None):
+    """Pick a random follow-up reminder, avoiding repeating the previous one."""
+    chooser = rng or random
+    candidates = [idx for idx in range(len(options)) if idx != last_idx]
+    if not candidates:
+        candidates = list(range(len(options)))
+    idx = chooser.choice(candidates)
+    return idx, options[idx]
 
 
-DRY_RUN = env_flag("DRY_RUN")
-FORCE = env_flag("FORCE")
-
-# Order matters: Ilham first, then Nia.
-# Nia has two accounts; a reply from either one counts as a reply from Nia.
-PEOPLE = {ILHAM_ID: "Ilham", NIA_ID: "Nia"}
-if NIA_ID_2:
-    PEOPLE[NIA_ID_2] = "Nia"
-
-ALL_PEOPLE = list(dict.fromkeys(PEOPLE.values()))
-
-
-def load_holidays():
+def load_holidays(today=None, path=None):
     """Load the tracked holiday calendar, failing open with a warning."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), HOLIDAY_FILE)
+    holiday_path = path or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), HOLIDAY_FILE
+    )
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(holiday_path, encoding="utf-8") as handle:
             holidays = json.load(handle)
     except (OSError, json.JSONDecodeError) as exc:
         print(f"WARNING: could not load {HOLIDAY_FILE}: {exc}")
@@ -214,17 +289,23 @@ def load_holidays():
     if not isinstance(holidays, dict):
         print(f"WARNING: {HOLIDAY_FILE} must contain a JSON object; ignoring it")
         return {}
+    if today and holidays:
+        year_prefix = f"{today.year:04d}-"
+        if not any(str(key).startswith(year_prefix) for key in holidays):
+            print(
+                f"WARNING: {HOLIDAY_FILE} has no entries for {today.year}; "
+                "update it when the new calendar is published"
+            )
     return holidays
 
 
-HOLIDAYS = load_holidays()
-
-
-def load_nia_off():
+def load_nia_off(today=None, path=None):
     """Load Nia's school-holiday ranges, failing open with a warning."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), NIA_OFF_FILE)
+    nia_off_path = path or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), NIA_OFF_FILE
+    )
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(nia_off_path, encoding="utf-8") as handle:
             data = json.load(handle)
     except (OSError, json.JSONDecodeError) as exc:
         print(f"WARNING: could not load {NIA_OFF_FILE}: {exc}")
@@ -254,70 +335,114 @@ def load_nia_off():
             )
             continue
         ranges.append((start, end, name))
+
+    if today and ranges and max(end for _, end, _ in ranges) < today:
+        print(
+            f"WARNING: all ranges in {NIA_OFF_FILE} are before {today.isoformat()}; "
+            "update it for the new academic year"
+        )
     return ranges
 
 
-NIA_OFF_RANGES = load_nia_off()
-
-
-def nia_off_reason(today):
+def nia_off_reason(today, ranges):
     """Return Nia's school-holiday name for today, or None on a workday."""
-    for start, end, name in NIA_OFF_RANGES:
+    for start, end, name in ranges:
         if start <= today <= end:
             return name
     return None
 
 
-def telegram(method, params=None):
-    """Call the Bot API, retrying briefly when rate limited."""
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+def _retry_delay(attempt, retry_after=None):
+    if retry_after is not None:
+        return min(int(retry_after) + 1, 30)
+    return min(2 ** attempt, 15)
+
+
+def telegram(config, method, params=None):
+    """Call the Bot API, retrying briefly on rate limits and transient failures."""
+    url = f"https://api.telegram.org/bot{config.bot_token}/{method}"
     data = urllib.parse.urlencode(params or {}).encode()
-    for attempt in range(4):
+    for attempt in range(MAX_API_ATTEMPTS):
         request = urllib.request.Request(url, data=data)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                payload = json.load(response)
+            if not payload.get("ok"):
+                desc = payload.get("description", "unknown error")
+                raise RuntimeError(f"Telegram {method} returned ok=false: {desc}")
+            return payload
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode(errors="replace")
+            if exc.code in RETRYABLE_HTTP_CODES and attempt < MAX_API_ATTEMPTS - 1:
+                retry_after = None
+                if exc.code == 429:
+                    try:
+                        retry_after = json.loads(body).get("parameters", {}).get("retry_after", 5)
+                    except ValueError:
+                        retry_after = 5
+                time.sleep(_retry_delay(attempt, retry_after))
+                continue
+            raise RuntimeError(
+                f"Telegram {method} failed: {exc.code} {body[:200]}"
+            ) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt < MAX_API_ATTEMPTS - 1:
+                time.sleep(_retry_delay(attempt))
+                continue
+            raise RuntimeError(f"Telegram {method} network error: {exc}") from None
+
+
+def github(config, method, path, payload=None):
+    """Read or write a file through the GitHub contents API with transient retries."""
+    url = f"https://api.github.com/repos/{config.repo}/{path}"
+    data = json.dumps(payload).encode() if payload is not None else None
+    headers = {
+        "Authorization": f"Bearer {config.gh_token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+    }
+    for attempt in range(MAX_API_ATTEMPTS):
+        request = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
+            if exc.code == 404 and method == "GET":
+                return None
             body = exc.read().decode(errors="replace")
-            if exc.code == 429 and attempt < 3:
-                try:
-                    delay = json.loads(body).get("parameters", {}).get("retry_after", 5)
-                except ValueError:
-                    delay = 5
-                time.sleep(min(int(delay) + 1, 30))
+            if exc.code in RETRYABLE_HTTP_CODES and attempt < MAX_API_ATTEMPTS - 1:
+                time.sleep(_retry_delay(attempt))
                 continue
-            raise RuntimeError(f"Telegram {method} failed: {exc.code} {body[:200]}") from exc
+            raise RuntimeError(
+                f"GitHub {method} {path} failed: {exc.code} {body[:200]}"
+            ) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt < MAX_API_ATTEMPTS - 1:
+                time.sleep(_retry_delay(attempt))
+                continue
+            raise RuntimeError(
+                f"GitHub {method} {path} network error: {exc}"
+            ) from None
 
 
-def github(method, path, payload=None):
-    """Read or write a file through the GitHub contents API."""
-    url = f"https://api.github.com/repos/{REPO}/{path}"
-    data = json.dumps(payload).encode() if payload is not None else None
-    headers = {
-        "Authorization": f"Bearer {GH_TOKEN}",
-        "Accept": "application/vnd.github+json",
-        "Content-Type": "application/json",
-    }
-    request = urllib.request.Request(url, data=data, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404 and method == "GET":
-            return None
-        body = exc.read().decode(errors="replace")
-        raise RuntimeError(f"GitHub {method} {path} failed: {exc.code} {body[:200]}") from exc
-
-
-def read_state():
-    file_info = github("GET", f"contents/{STATE_FILE}")
+def read_state(config):
+    file_info = github(config, "GET", f"contents/{STATE_FILE}")
     if not file_info:
-        return {"date": "", "offset": 0, "replied": [], "last_sent": 0, "thanked": False}, None
+        return {
+            "date": "",
+            "offset": 0,
+            "replied": [],
+            "last_sent": 0,
+            "last_slot": -1,
+            "reminded": False,
+            "last_followup": None,
+            "thanked": False,
+        }, None
     state = json.loads(base64.b64decode(file_info["content"]).decode())
     return state, file_info["sha"]
 
 
-def write_state(state, sha):
+def write_state(config, state, sha):
     payload = {
         "message": "Update attendance reminder state",
         "content": base64.b64encode(json.dumps(state).encode()).decode(),
@@ -325,14 +450,107 @@ def write_state(state, sha):
     }
     if sha:
         payload["sha"] = sha
-    github("PUT", f"contents/{STATE_FILE}", payload)
+    github(config, "PUT", f"contents/{STATE_FILE}", payload)
 
 
-def main():
-    now = dt.datetime.now(WIB)
+def fetch_updates(config, offset):
+    """Fetch all pending Telegram updates.
+
+    In dry-run mode, read without an offset so Telegram never acknowledges
+    updates on the server.
+    """
+    if config.dry_run:
+        updates = telegram(config, "getUpdates", {"limit": 100}).get("result", [])
+        return updates, offset
+
+    all_updates = []
+    next_offset = offset
+    while True:
+        batch = telegram(
+            config, "getUpdates", {"offset": next_offset, "limit": 100}
+        ).get("result", [])
+        if not batch:
+            break
+        all_updates.extend(batch)
+        next_offset = max(item["update_id"] for item in batch) + 1
+        if len(batch) < 100:
+            break
+    return all_updates, next_offset
+
+
+def process_updates(updates, config, state, now):
+    """Record check-in replies and /off or /status commands from updates."""
+    midnight_ts = dt.datetime.combine(
+        now.date(), dt.time(0, 0), tzinfo=WIB
+    ).timestamp()
+    reply_start_ts = (
+        dt.datetime.combine(now.date(), dt.time(START_HOUR, START_MINUTE), tzinfo=WIB)
+        - dt.timedelta(minutes=REPLY_EARLY_MINUTES)
+    ).timestamp()
+    name_lookup = {name.lower(): name for name in config.all_people}
+    status_requested = False
+
+    for item in updates:
+        is_new_message = "message" in item
+        message = item.get("message") or item.get("edited_message") or {}
+        if not message:
+            continue
+        sender = message.get("from", {})
+        if sender.get("is_bot"):
+            continue
+        if message.get("chat", {}).get("id") != config.chat_id:
+            continue
+
+        sender_name = config.people.get(sender.get("id"))
+        if not sender_name:
+            continue
+
+        msg_ts = message.get("date", 0)
+        text = (message.get("text") or "").strip()
+
+        if text.startswith("/"):
+            parts = text.split(maxsplit=1)
+            command = parts[0].split("@")[0].lower()
+            if command in {"/off", "/cuti", "/izin"} and msg_ts >= midnight_ts:
+                target = sender_name
+                if len(parts) > 1:
+                    candidate = parts[1].strip().lower()
+                    target = name_lookup.get(candidate, target)
+                if target not in state["replied"]:
+                    state["replied"].append(target)
+                continue
+            if command == "/status" and msg_ts >= midnight_ts and is_new_message:
+                status_requested = True
+                continue
+
+        if msg_ts >= reply_start_ts and sender_name not in state["replied"]:
+            state["replied"].append(sender_name)
+
+    return status_requested
+
+
+def format_status_message(expected, replied, pending, nia_off):
+    """Format a concise status summary for /status commands."""
+    replied_text = ", ".join(replied) if replied else "-"
+    pending_text = ", ".join(pending) if pending else "-"
+    lines = [
+        "📋 Today's check-in status",
+        f"• Expected: {', '.join(expected)}",
+        f"• Replied: {replied_text}",
+        f"• Pending: {pending_text}",
+    ]
+    if nia_off:
+        lines.append(f"• Note: Nia off ({nia_off})")
+    return "\n".join(lines)
+
+
+def run(config, now=None, holiday_path=None, nia_off_path=None, rng=None):
+    """Run one attendance check cycle."""
+    now = now or dt.datetime.now(WIB)
     today = now.date().isoformat()
 
-    holiday = HOLIDAYS.get(today)
+    holidays = load_holidays(today=now.date(), path=holiday_path)
+    holiday = holidays.get(today)
     if holiday:
         if isinstance(holiday, dict):
             kind = holiday.get("type", "holiday").replace("_", " ")
@@ -344,67 +562,83 @@ def main():
 
     # National holidays skip everyone. On Nia's school holidays, Ilham still
     # receives reminders; Nia is simply not expected or named.
-    nia_off = nia_off_reason(now.date())
-    expected = ["Ilham"] if nia_off else ALL_PEOPLE
+    nia_off_ranges = load_nia_off(today=now.date(), path=nia_off_path)
+    nia_off = nia_off_reason(now.date(), nia_off_ranges)
+    expected = ["Ilham"] if nia_off else config.all_people
 
-    day_start = dt.datetime.combine(
-        now.date(), dt.time(START_HOUR, START_MINUTE), tzinfo=WIB
-    ).timestamp()
+    state, sha = read_state(config)
+    original_state = copy.deepcopy(state)
 
-    state, sha = read_state()
-    first_run = state.get("date") != today
-    if first_run:
+    if state.get("date") != today:
         state = {
             "date": today,
             "offset": state.get("offset", 0),
             "replied": [],
             "last_sent": 0,
             "last_slot": -1,
+            "reminded": False,
+            "last_followup": None,
             "thanked": False,
         }
 
-    # In dry-run mode, read updates without an offset so Telegram does not
-    # acknowledge them. Otherwise a later real run would never see those replies.
-    params = {} if DRY_RUN else {"offset": state.get("offset", 0)}
-    updates = telegram("getUpdates", params).get("result", [])
-    if updates and not DRY_RUN:
-        state["offset"] = max(item["update_id"] for item in updates) + 1
+    updates, next_offset = fetch_updates(config, state.get("offset", 0))
+    if not config.dry_run:
+        state["offset"] = next_offset
 
-    for item in updates:
-        message = item.get("message") or item.get("edited_message") or {}
-        if not message:
-            continue
-        sender = message.get("from", {})
-        if sender.get("is_bot"):
-            continue
-        if message.get("chat", {}).get("id") != CHAT_ID:
-            continue
-        if message.get("date", 0) < day_start:
-            continue
-        name = PEOPLE.get(sender.get("id"))
-        if name and name not in state["replied"]:
-            state["replied"].append(name)
+    status_requested = process_updates(updates, config, state, now)
 
     # Nia's replies are still recorded, but only expected people count toward
     # pending reminders and the thank-you.
     pending = [name for name in expected if name not in state["replied"]]
-    slot = int(now.timestamp() // SLOT_SECONDS)
-    slot_ready = slot > state.get("last_slot", -1)
-    in_window = dt.time(START_HOUR, START_MINUTE) <= now.time() <= dt.time(END_HOUR, END_MINUTE)
-    allowed = in_window or FORCE
 
-    sent = False
-    if pending and (first_run or slot_ready or FORCE) and allowed:
+    raw_slot = int((now.timestamp() + SLOT_TOLERANCE_SECONDS) // SLOT_SECONDS)
+    final_slot = int(
+        dt.datetime.combine(now.date(), dt.time(21, 0), tzinfo=WIB).timestamp()
+        // SLOT_SECONDS
+    )
+    slot = raw_slot if config.force else min(raw_slot, final_slot)
+    slot_ready = slot > state.get("last_slot", -1)
+
+    start_dt = dt.datetime.combine(
+        now.date(), dt.time(START_HOUR, START_MINUTE), tzinfo=WIB
+    ) - dt.timedelta(seconds=WINDOW_EARLY_GRACE_SECONDS)
+    end_dt = dt.datetime.combine(
+        now.date(), dt.time(END_HOUR, END_MINUTE), tzinfo=WIB
+    )
+    in_window = start_dt <= now < end_dt
+    allowed = in_window or config.force
+
+    already_reminded = state.get("reminded", bool(state.get("last_sent", 0)))
+    actions = []
+
+    if status_requested:
+        actions.append("status")
+        if not config.dry_run:
+            status_text = format_status_message(
+                expected, state["replied"], pending, nia_off
+            )
+            telegram(config, "sendMessage", {"chat_id": config.chat_id, "text": status_text})
+
+    if pending and (slot_ready or config.force) and allowed:
         who = ", ".join(pending)
-        if first_run:
+        if not already_reminded:
             text = daily_pick(FIRST_REMINDERS, today, "first").format(who=who)
+            action = "first_reminder"
+            followup_idx = None
         else:
-            text = daily_pick(FOLLOWUP_REMINDERS, today, "followup").format(who=who)
-        if not DRY_RUN:
-            telegram("sendMessage", {"chat_id": CHAT_ID, "text": text})
+            followup_idx, template = pick_followup(
+                FOLLOWUP_REMINDERS, state.get("last_followup"), rng=rng
+            )
+            text = template.format(who=who)
+            action = "followup_reminder"
+        actions.append(action)
+        if not config.dry_run:
+            telegram(config, "sendMessage", {"chat_id": config.chat_id, "text": text})
             state["last_sent"] = now.timestamp()
             state["last_slot"] = slot
-        sent = not DRY_RUN
+            state["reminded"] = True
+            if followup_idx is not None:
+                state["last_followup"] = followup_idx
 
     just_completed = not pending and not state.get("thanked", False)
     if just_completed and allowed:
@@ -412,21 +646,30 @@ def main():
             text = daily_pick(THANK_YOU_SOLO_MESSAGES, today, "thanks_solo")
         else:
             text = daily_pick(THANK_YOU_MESSAGES, today, "thanks")
-        if not DRY_RUN:
-            telegram("sendMessage", {"chat_id": CHAT_ID, "text": text})
+        actions.append("thank_you")
+        if not config.dry_run:
+            telegram(config, "sendMessage", {"chat_id": config.chat_id, "text": text})
             state["thanked"] = True
             state["last_sent"] = now.timestamp()
             state["last_slot"] = slot
-        sent = not DRY_RUN
 
-    if not DRY_RUN:
-        write_state(state, sha)
+    if not config.dry_run and state != original_state:
+        write_state(config, state, sha)
+
+    sent = bool(actions) and not config.dry_run
+    action_label = ",".join(actions) if actions else "-"
     print(
         f"{now:%Y-%m-%d %H:%M WIB} | expected: {expected} | "
         f"replied: {state['replied'] or '-'} | pending: {pending or '-'} | "
         f"thanked: {state.get('thanked', False)} | nia_off: {nia_off or '-'} | "
-        f"slot: {slot} | sent: {sent} | dry_run: {DRY_RUN}"
+        f"slot: {slot} | actions: {action_label} | sent: {sent} | "
+        f"dry_run: {config.dry_run}"
     )
+
+
+def main():
+    config = load_config()
+    run(config)
 
 
 if __name__ == "__main__":

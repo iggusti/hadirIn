@@ -9,7 +9,8 @@ A Telegram bot that reminds **Ilham** and **Nia** to check in for attendance on 
 - At every check, a reminder is sent if anyone is still pending. Someone who replied is no longer named in the reminder; someone who has not replied keeps getting reminded at every slot.
 - Once everyone expected that day has replied, the next check sends a warm thank-you message and the bot stops until the next weekday. The thank-you is sent only once per day.
 - On **Nia's school-holiday dates**, only Ilham is expected. The bot still posts in the group and reads replies, but it names and thanks only Ilham. Nia can see the messages and reply if she wants; her reply is not required.
-- Message wording is chosen randomly once per day (deterministic by date) from a large pool of English, Indonesian, and Arabic variants, so reminders stay fresh.
+- Message wording comes from a large pool of English, Indonesian, and Arabic variants: the first reminder and thank-you message are chosen deterministically per day, while follow-up reminders are picked randomly for each notification so consecutive pings stay fresh.
+- Replies from **16:00 WIB** onward count as today's check-in. You can also send `/off` (or `/cuti`, `/izin`, optionally followed by a name like `/off nia`) any time that day to excuse someone, or `/status` to check who is still pending (processed on the next scheduled run).
 - Runs **Monday to Friday** only. State resets automatically at 16:30 WIB each day.
 - Indonesian **national holidays** and **joint leave days** (cuti bersama) are skipped completely: no reminder, no thank-you, and no state change.
 
@@ -42,7 +43,8 @@ and names only Ilham.
 | `nia_off.json` | Nia's MAN 2 Kota Cilegon school-holiday ranges. Only Ilham is expected on those dates. |
 | `state.json` | Created automatically in the repo. Stores the date, Telegram offset, who replied, the last send slot, and whether the thank-you was sent. Contains no tokens. |
 | `.github/workflows/reminder.yml` | GitHub Actions schedule. |
-| `simple_reminder_bot.py` | Legacy one-shot version (single 16:30 reminder, no escalation). |
+| `test_attendance_bot.py` | Standard-library unit tests (`python -m unittest`). |
+| `legacy/simple_reminder_bot.py` | Legacy one-shot version (single 16:30 reminder, no escalation). |
 | `AGENTS.md` | Instructions for coding agents working on this repository. |
 
 ## Holidays and school breaks

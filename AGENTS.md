@@ -8,8 +8,9 @@ Instructions for agents working on this repository.
 reminder at 16:30 WIB on weekdays, then checks every 30 minutes until 21:00 WIB
 and reminds only people who have not replied in the group. Once everyone
 expected that day has replied, it sends one warm thank-you message and stops for
-the day. On Nia's school-holiday dates, only Ilham is expected. Notification
-messages rotate daily across English, Indonesian, and Arabic variants.
+the day. On Nia's school-holiday dates, only Ilham is expected. First reminders
+and thank-you messages rotate daily across English, Indonesian, and Arabic
+variants, while follow-up reminders are picked randomly per notification.
 
 ## Active files
 
@@ -18,7 +19,8 @@ messages rotate daily across English, Indonesian, and Arabic variants.
   skips these dates before touching state or Telegram.
 - `nia_off.json` — Nia's MAN 2 Kota Cilegon school-holiday date ranges. On these
   dates only Ilham is expected, named, and thanked.
-- `simple_reminder_bot.py` — legacy one-shot version; do not use for new work.
+- `test_attendance_bot.py` — standard-library unit tests (`python -m unittest`).
+- `legacy/simple_reminder_bot.py` — legacy one-shot version; do not use for new work.
 - `.github/workflows/reminder.yml` — GitHub Actions workflow.
 - `state.json` — runtime state, created/updated by the bot. Never edit by hand
   unless debugging, and never commit secrets inside it.

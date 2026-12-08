@@ -2,8 +2,8 @@
 
 Usage:
 1. Set BOT_TOKEN and CHAT_ID as environment variables / in .env
-2. pip install -r requirements.txt
-3. python simple_reminder_bot.py
+2. pip install -r legacy/requirements.txt
+3. python legacy/simple_reminder_bot.py
 
 This is the legacy one-shot version. The active bot with hourly escalation
 is attendance_bot.py.
