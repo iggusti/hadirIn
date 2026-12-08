@@ -44,7 +44,10 @@ Thank you, Ilham and Nia — really appreciate you both. Have a lovely rest of y
 
 `holidays.json` follows the official **SKB 3 Menteri** calendar and currently
 covers 2026 and 2027. It includes both national holidays and joint leave
-(cuti bersama).
+(cuti bersama). Sources:
+[SKB 2026](https://setneg.go.id/baca/index/inilah_skb_3_menteri_libur_nasional_dan_cuti_bersama_2026)
+and
+[SKB 2027](https://setneg.go.id/baca/index/inilah_skb_3_menteri_libur_nasional_dan_cuti_bersama_2027).
 
 When the bot starts, it checks the current date in `Asia/Jakarta`. If the date
 is listed, it logs the holiday and exits before reading state, fetching
