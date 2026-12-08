@@ -4,10 +4,11 @@ A Telegram bot that reminds **Ilham** and **Nia** to check in for attendance on 
 
 ## How it works
 
-- At **16:30 WIB**, the bot sends a reminder to the group with Ilham, Nia, and the bot.
+- At **16:30 WIB**, the bot sends a reminder to the group and names Ilham and Nia on a normal weekday.
 - After that it checks every **30 minutes** — 17:00, 17:30, 18:00, 18:30, 19:00, 19:30, 20:00, 20:30, and finally **21:00 WIB**.
 - At every check, a reminder is sent if anyone is still pending. Someone who replied is no longer named in the reminder; someone who has not replied keeps getting reminded at every slot.
-- Once both have replied, the next check sends a warm thank-you message and the bot stops until the next weekday. The thank-you is sent only once per day.
+- Once everyone expected that day has replied, the next check sends a warm thank-you message and the bot stops until the next weekday. The thank-you is sent only once per day.
+- On **Nia's school-holiday dates**, only Ilham is expected. The bot still posts in the group and reads replies, but it names and thanks only Ilham. Nia can see the messages and reply if she wants; her reply is not required.
 - Message wording is chosen randomly once per day (deterministic by date) from a large pool of English, Indonesian, and Arabic variants, so reminders stay fresh.
 - Runs **Monday to Friday** only. State resets automatically at 16:30 WIB each day.
 - Indonesian **national holidays** and **joint leave days** (cuti bersama) are skipped completely: no reminder, no thank-you, and no state change.
@@ -29,18 +30,24 @@ Example thank-you message (varies by day/language):
 Thank you, Ilham and Nia — really appreciate you both. Have a lovely rest of your day!
 ```
 
+On Nia's school-holiday dates, the thank-you uses a separate single-person pool
+and names only Ilham.
+
 ## Files
 
 | File | Purpose |
 | --- | --- |
 | `attendance_bot.py` | Main logic: read updates, match user IDs, send reminders, save state. |
-| `holidays.json` | Indonesian national holidays and joint leave dates. The bot skips these dates. |
+| `holidays.json` | Indonesian national holidays and joint leave dates. The bot skips these dates completely. |
+| `nia_off.json` | Nia's MAN 2 Kota Cilegon school-holiday ranges. Only Ilham is expected on those dates. |
 | `state.json` | Created automatically in the repo. Stores the date, Telegram offset, who replied, the last send slot, and whether the thank-you was sent. Contains no tokens. |
 | `.github/workflows/reminder.yml` | GitHub Actions schedule. |
 | `simple_reminder_bot.py` | Legacy one-shot version (single 16:30 reminder, no escalation). |
 | `AGENTS.md` | Instructions for coding agents working on this repository. |
 
-## Holidays
+## Holidays and school breaks
+
+### National holidays
 
 `holidays.json` follows the official **SKB 3 Menteri** calendar and currently
 covers 2026 and 2027. It includes both national holidays and joint leave
@@ -56,6 +63,34 @@ Telegram updates, or sending anything.
 Update the file once a year when the next SKB is published. If the file is
 missing or invalid, the bot logs a warning and continues normally instead of
 silently stopping.
+
+### Nia's school holidays
+
+`nia_off.json` contains inclusive date ranges when Nia is on a school break at
+MAN 2 Kota Cilegon. The school does not publish a separate machine-readable
+calendar, so the bot follows the **Kanwil Kemenag Provinsi Banten** madrasah
+calendar: Keputusan Kepala Kantor Wilayah Kementerian Agama Provinsi Banten
+Nomor **025/B/Tahun 2026** (23 June 2026). The signed PDF is available
+[here](https://drive.google.com/file/d/1byAWx7N_evHzvpOTGtu42s_lIOCQYg9U/view).
+
+Current ranges for TA 2026/2027:
+
+| Dates | Reason |
+| --- | --- |
+| 21 December 2026 – 2 January 2027 | Libur Semester Ganjil |
+| 9 February 2027 | Perkiraan Libur Awal Ramadhan |
+| 2–13 March 2027 | Perkiraan Libur sekitar Hari Raya Idul Fitri 1448 H |
+| 21 June – 10 July 2027 | Libur Akhir Tahun Pelajaran |
+
+On these dates the bot still reads state and Telegram updates and still sends
+to the group, but only **Ilham** is expected, named, and thanked. Nia can see
+the messages and reply if she wants, but her reply is not required. National
+holidays take precedence and still skip everyone.
+
+If `nia_off.json` is missing or invalid, the bot logs a warning and expects
+both people, so it fails open. Update the ranges when the next Kaldik is
+published. Do not put school breaks in `holidays.json`; that file is only for
+national holidays and cuti bersama.
 
 ## Schedule
 
