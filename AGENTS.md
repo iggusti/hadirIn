@@ -13,6 +13,8 @@ messages rotate daily across English, Indonesian, and Arabic variants.
 ## Active files
 
 - `attendance_bot.py` — the active bot. Uses only the Python standard library.
+- `holidays.json` — Indonesian national holidays and joint leave dates. The bot
+  skips these dates before touching state or Telegram.
 - `simple_reminder_bot.py` — legacy one-shot version; do not use for new work.
 - `.github/workflows/reminder.yml` — GitHub Actions workflow.
 - `state.json` — runtime state, created/updated by the bot. Never edit by hand
@@ -39,6 +41,11 @@ messages rotate daily across English, Indonesian, and Arabic variants.
 7. Deduplication is slot-based: at most one reminder per 30-minute slot, and one
    thank-you per day via the `thanked` flag. Anyone still pending must be
    reminded at every new slot; do not revert to a time-based interval.
+8. Indonesian national holidays and joint leave (cuti bersama) must be skipped
+   before reading state, fetching Telegram updates, or sending messages. Keep
+   `holidays.json` aligned with the official SKB 3 Menteri calendar and update
+   it when the next year's SKB is published. If the file is missing or invalid,
+   log a warning and continue normally (fail open).
 
 ## Environment notes for this workspace
 
