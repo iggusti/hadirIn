@@ -1,7 +1,8 @@
 """Attendance reminder bot with 30-minute escalation for Ilham and Nia.
 
 Runs through GitHub Actions between 16:30 and 21:00 WIB, Monday to Friday.
-Indonesian national holidays and joint leave days are skipped.
+Indonesian national holidays and joint leave days are skipped. On Nia's
+school-holiday dates, only Ilham is expected and reminded.
 State (who replied, Telegram update offset, last send time) is stored in
 state.json in the same repository.
 """
@@ -28,6 +29,7 @@ REPO = os.environ["REPO"]
 
 STATE_FILE = "state.json"
 HOLIDAY_FILE = "holidays.json"
+NIA_OFF_FILE = "nia_off.json"
 START_HOUR, START_MINUTE = 16, 30
 END_HOUR, END_MINUTE = 21, 30  # final 21:00 slot, with grace for late triggers
 SLOT_SECONDS = 30 * 60  # at most one reminder per 30-minute slot
@@ -140,6 +142,44 @@ THANK_YOU_MESSAGES = [
     "✅ الحضور مكتمل!\n\nشكرًا لكما، إلهام ونيا. ممتنون لكما — نتمنى لكما بقية يوم سعيدة 💫",
 ]
 
+# Used only on Nia's school-holiday dates, when Ilham is the only person
+# expected. These messages name Ilham alone so Nia is not asked to reply.
+THANK_YOU_SOLO_MESSAGES = [
+    # English
+    "✅ You’re all set!\n\nThank you, Ilham — really appreciate the check-in. Have a lovely rest of your day!",
+    "✅ Check-in complete!\n\nThanks so much, Ilham! Glad to hear from you. Enjoy a cozy evening 💛",
+    "✅ All done!\n\nBig thanks to Ilham for checking in. Wishing you a wonderful rest of the day!",
+    "✅ You’re checked in!\n\nThank you, Ilham — you’re the best! Have a warm and relaxing evening 😊",
+    "✅ All set!\n\nThanks, Ilham! Appreciate you checking in. Enjoy the rest of your day 🌼",
+    "✅ We’re all good!\n\nThank you, Ilham. So happy to have you checked in — have a lovely evening!",
+    "✅ Done and dusted!\n\nThanks a lot, Ilham! Really appreciate the quick check-in. Have a great rest of your day 💫",
+    "✅ You’re all checked in!\n\nWarm thanks to Ilham. Hope the rest of your evening is peaceful and nice!",
+    "✅ Complete!\n\nThank you, Ilham, for checking in. Sending you good vibes for the rest of the day 😊",
+    "✅ All here!\n\nThanks, Ilham! Lovely to hear from you — have a beautiful evening 💛",
+    # Indonesian
+    "✅ Sudah lengkap!\n\nTerima kasih, Ilham — senang banget sudah check-in. Semoga malamnya menyenangkan ya!",
+    "✅ Kamu sudah hadir!\n\nMakasih banyak, Ilham! Kamu keren. Selamat lanjut istirahat dan semoga harinya indah 💛",
+    "✅ Check-in beres!\n\nTerima kasih ya, Ilham. Senang dengar kabarnya — semoga sisa harinya hangat dan nyaman 😊",
+    "✅ Lengkap sudah!\n\nMakasih Ilham sudah check-in. Semoga malamnya menyenangkan dan penuh ketenangan 🌼",
+    "✅ Sudah absen!\n\nTerima kasih banyak, Ilham! Semoga sisa hari ini berjalan baik dan menyenangkan ya 💫",
+    "✅ Sip, beres!\n\nMakasih ya Ilham sudah kabari. Semoga malamnya enak dan hati tetap hangat 😊",
+    "✅ Kamu sudah check-in!\n\nTerima kasih, Ilham. Senang semuanya sudah lengkap — selamat menikmati sisa hari ini!",
+    "✅ Beres semua!\n\nMakasih banyak buat Ilham. Semoga malam ini tenang, nyaman, dan menyenangkan 💛",
+    "✅ Lengkap!\n\nTerima kasih Ilham sudah check-in hari ini. Semoga sisa harinya manis dan menyenangkan ya 🌼",
+    "✅ Sudah komplit!\n\nMakasih ya, Ilham! Senang banget kamu sudah check-in. Semoga malamnya indah 💫",
+    # Arabic
+    "✅ تم تسجيل حضورك!\n\nشكرًا لك، إلهام — سعدنا جدًا بردّك. نتمنى لك بقية يوم لطيفة!",
+    "✅ اكتمل الحضور!\n\nشكرًا جزيلًا، إلهام! سعدنا بسماع أخبارك. نتمنى لك أمسية جميلة 💛",
+    "✅ تمّت المتابعة!\n\nشكرًا لك، إلهام، على تسجيل الحضور. نتمنى لك بقية يوم هادئة وممتعة 😊",
+    "✅ أنت حاضر!\n\nشكرًا إلهام! نقدّر تجاوبك. نتمنى لك أمسية دافئة وجميلة 🌼",
+    "✅ اكتمل كل شيء!\n\nشكرًا من القلب، إلهام. سعدنا بتسجيل حضورك — أتمنى لك وقتًا ممتعًا 💫",
+    "✅ تم الحضور!\n\nشكرًا لك، إلهام. وجودك يسعدنا دائمًا — نتمنى لك بقية يوم رائعة!",
+    "✅ اكتمل التسجيل!\n\nشكرًا جزيلاً إلهام! نتمنى لك مساءً هادئًا وسعيدًا 😊",
+    "✅ كل شيء تمام!\n\nشكرًا لك، إلهام، على الرد السريع. أتمنى لك بقية يوم مليئة بالراحة 💛",
+    "✅ تم!\n\nشكرًا إلهام، سعدنا بتسجيل حضورك اليوم. نتمنى لك أمسية لطيفة وجميلة 🌼",
+    "✅ الحضور مكتمل!\n\nشكرًا لك، إلهام. ممتنون لك — نتمنى لك بقية يوم سعيدة 💫",
+]
+
 
 def daily_pick(options, today, purpose):
     """Pick one message variant deterministically for the given day."""
@@ -159,6 +199,8 @@ PEOPLE = {ILHAM_ID: "Ilham", NIA_ID: "Nia"}
 if NIA_ID_2:
     PEOPLE[NIA_ID_2] = "Nia"
 
+ALL_PEOPLE = list(dict.fromkeys(PEOPLE.values()))
+
 
 def load_holidays():
     """Load the tracked holiday calendar, failing open with a warning."""
@@ -176,6 +218,54 @@ def load_holidays():
 
 
 HOLIDAYS = load_holidays()
+
+
+def load_nia_off():
+    """Load Nia's school-holiday ranges, failing open with a warning."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), NIA_OFF_FILE)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"WARNING: could not load {NIA_OFF_FILE}: {exc}")
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("ranges"), list):
+        print(
+            f"WARNING: {NIA_OFF_FILE} must contain an object with a 'ranges' list; "
+            "ignoring it"
+        )
+        return []
+
+    ranges = []
+    for item in data["ranges"]:
+        try:
+            start = dt.date.fromisoformat(item["start"])
+            end = dt.date.fromisoformat(item["end"])
+            name = str(item.get("name") or "school holiday")
+        except (KeyError, TypeError, ValueError) as exc:
+            print(
+                f"WARNING: skipping invalid range in {NIA_OFF_FILE}: "
+                f"{item!r} ({exc})"
+            )
+            continue
+        if start > end:
+            print(
+                f"WARNING: skipping reversed range in {NIA_OFF_FILE}: {item!r}"
+            )
+            continue
+        ranges.append((start, end, name))
+    return ranges
+
+
+NIA_OFF_RANGES = load_nia_off()
+
+
+def nia_off_reason(today):
+    """Return Nia's school-holiday name for today, or None on a workday."""
+    for start, end, name in NIA_OFF_RANGES:
+        if start <= today <= end:
+            return name
+    return None
 
 
 def telegram(method, params=None):
@@ -252,6 +342,11 @@ def main():
         print(f"{now:%Y-%m-%d %H:%M WIB} | {kind}: {name} | skipped, no reminders sent")
         return
 
+    # National holidays skip everyone. On Nia's school holidays, Ilham still
+    # receives reminders; Nia is simply not expected or named.
+    nia_off = nia_off_reason(now.date())
+    expected = ["Ilham"] if nia_off else ALL_PEOPLE
+
     day_start = dt.datetime.combine(
         now.date(), dt.time(START_HOUR, START_MINUTE), tzinfo=WIB
     ).timestamp()
@@ -290,9 +385,9 @@ def main():
         if name and name not in state["replied"]:
             state["replied"].append(name)
 
-    pending = list(
-        dict.fromkeys(name for name in PEOPLE.values() if name not in state["replied"])
-    )
+    # Nia's replies are still recorded, but only expected people count toward
+    # pending reminders and the thank-you.
+    pending = [name for name in expected if name not in state["replied"]]
     slot = int(now.timestamp() // SLOT_SECONDS)
     slot_ready = slot > state.get("last_slot", -1)
     in_window = dt.time(START_HOUR, START_MINUTE) <= now.time() <= dt.time(END_HOUR, END_MINUTE)
@@ -313,7 +408,10 @@ def main():
 
     just_completed = not pending and not state.get("thanked", False)
     if just_completed and allowed:
-        text = daily_pick(THANK_YOU_MESSAGES, today, "thanks")
+        if nia_off:
+            text = daily_pick(THANK_YOU_SOLO_MESSAGES, today, "thanks_solo")
+        else:
+            text = daily_pick(THANK_YOU_MESSAGES, today, "thanks")
         if not DRY_RUN:
             telegram("sendMessage", {"chat_id": CHAT_ID, "text": text})
             state["thanked"] = True
@@ -324,8 +422,9 @@ def main():
     if not DRY_RUN:
         write_state(state, sha)
     print(
-        f"{now:%Y-%m-%d %H:%M WIB} | replied: {state['replied'] or '-'} | "
-        f"pending: {pending or '-'} | thanked: {state.get('thanked', False)} | "
+        f"{now:%Y-%m-%d %H:%M WIB} | expected: {expected} | "
+        f"replied: {state['replied'] or '-'} | pending: {pending or '-'} | "
+        f"thanked: {state.get('thanked', False)} | nia_off: {nia_off or '-'} | "
         f"slot: {slot} | sent: {sent} | dry_run: {DRY_RUN}"
     )
 
