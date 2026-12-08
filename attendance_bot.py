@@ -1,6 +1,7 @@
-"""Attendance reminder bot with hourly escalation for Ilham and Nia.
+"""Attendance reminder bot with 30-minute escalation for Ilham and Nia.
 
 Runs through GitHub Actions between 16:30 and 21:00 WIB, Monday to Friday.
+Indonesian national holidays and joint leave days are skipped.
 State (who replied, Telegram update offset, last send time) is stored in
 state.json in the same repository.
 """
@@ -26,6 +27,7 @@ GH_TOKEN = os.environ["GH_TOKEN"]
 REPO = os.environ["REPO"]
 
 STATE_FILE = "state.json"
+HOLIDAY_FILE = "holidays.json"
 START_HOUR, START_MINUTE = 16, 30
 END_HOUR, END_MINUTE = 21, 30  # final 21:00 slot, with grace for late triggers
 SLOT_SECONDS = 30 * 60  # at most one reminder per 30-minute slot
@@ -158,6 +160,24 @@ if NIA_ID_2:
     PEOPLE[NIA_ID_2] = "Nia"
 
 
+def load_holidays():
+    """Load the tracked holiday calendar, failing open with a warning."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), HOLIDAY_FILE)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            holidays = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"WARNING: could not load {HOLIDAY_FILE}: {exc}")
+        return {}
+    if not isinstance(holidays, dict):
+        print(f"WARNING: {HOLIDAY_FILE} must contain a JSON object; ignoring it")
+        return {}
+    return holidays
+
+
+HOLIDAYS = load_holidays()
+
+
 def telegram(method, params=None):
     """Call the Bot API, retrying briefly when rate limited."""
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
@@ -221,6 +241,17 @@ def write_state(state, sha):
 def main():
     now = dt.datetime.now(WIB)
     today = now.date().isoformat()
+
+    holiday = HOLIDAYS.get(today)
+    if holiday:
+        if isinstance(holiday, dict):
+            kind = holiday.get("type", "holiday").replace("_", " ")
+            name = holiday.get("name", "Holiday")
+        else:
+            kind, name = "holiday", str(holiday)
+        print(f"{now:%Y-%m-%d %H:%M WIB} | {kind}: {name} | skipped, no reminders sent")
+        return
+
     day_start = dt.datetime.combine(
         now.date(), dt.time(START_HOUR, START_MINUTE), tzinfo=WIB
     ).timestamp()
