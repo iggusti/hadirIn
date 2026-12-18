@@ -4,15 +4,18 @@ A Telegram bot that reminds **Ilham** and **Nia** to check in for attendance on 
 
 ## How it works
 
-- At **16:30 WIB**, the bot sends a reminder to the group and names Ilham and Nia on a normal weekday.
+- At **08:00 WIB** every day, the bot checks whether anyone missed check-in on their **last working day** (based on recorded daily history in `state.json`):
+  - **Ilham** is checked against his last working day (Monday–Friday, excluding `holidays.json`) **even if today is a holiday or weekend** (e.g., if Friday is missed, Ilham is notified on Saturday 08:00 WIB; deduplicated via `missed_notified` so it is not repeated).
+  - **Nia** is checked only if **today** is her working day (Monday–Friday, excluding `holidays.json` and `nia_off.json`), against her own last working day (e.g., if Friday is missed, Nia is notified on Monday 08:00 WIB).
+  - If someone missed their last working day, the bot sends a separate Indonesian notification naming that person and the missed date so they can confirm right away. Late replies sent up to `23:59 WIB` on that day still count as attended.
+- At **16:30 WIB** (Monday–Friday, excluding national holidays), the bot sends a reminder to the group and names Ilham and Nia on a normal weekday.
 - After that it checks every **30 minutes** — 17:00, 17:30, 18:00, 18:30, 19:00, 19:30, 20:00, 20:30, and finally **21:00 WIB**.
 - At every check, a reminder is sent if anyone is still pending. Someone who replied is no longer named in the reminder; someone who has not replied keeps getting reminded at every slot.
 - Once everyone expected that day has replied, the next check sends a warm thank-you message and the bot stops until the next weekday. The thank-you is sent only once per day.
 - On **Nia's school-holiday dates**, only Ilham is expected. The bot still posts in the group and reads replies, but it names and thanks only Ilham. Nia can see the messages and reply if she wants; her reply is not required.
 - Message wording comes from a large pool of English, Indonesian, and Arabic variants: the first reminder and thank-you message are chosen deterministically per day, while follow-up reminders are picked randomly for each notification so consecutive pings stay fresh.
-- Replies from **16:00 WIB** onward count as today's check-in. You can also send `/off` (or `/cuti`, `/izin`, optionally followed by a name like `/off nia`) any time that day to excuse someone, or `/status` to check who is still pending (processed on the next scheduled run).
-- Runs **Monday to Friday** only. State resets automatically at 16:30 WIB each day.
-- Indonesian **national holidays** and **joint leave days** (cuti bersama) are skipped completely: no reminder, no thank-you, and no state change.
+- Replies from **16:00 WIB** until **23:59 WIB** count as that day's check-in (late replies between 21:30 and 23:59 WIB are credited to that day during the next run). You can also send `/off` (or `/cuti`, `/izin`, optionally followed by a name like `/off nia`) any time that day to excuse someone, or `/status` to check who is still pending (processed on the next scheduled run).
+- Evening check-ins run **Monday to Friday** only (weekends and Indonesian **national holidays / joint leave** skip evening reminders). State resets automatically each day.
 
 Example follow-up message when Nia has not replied (varies by day/language):
 
@@ -39,7 +42,7 @@ and names only Ilham.
 | File | Purpose |
 | --- | --- |
 | `attendance_bot.py` | Main logic: read updates, match user IDs, send reminders, save state. |
-| `holidays.json` | Indonesian national holidays and joint leave dates. The bot skips these dates completely. |
+| `holidays.json` | Indonesian national holidays and joint leave dates. Evening reminders skip these dates completely; the 08:00 WIB check still runs for Ilham if his previous workday was missed. |
 | `nia_off.json` | Nia's MAN 2 Kota Cilegon school-holiday ranges. Only Ilham is expected on those dates. |
 | `state.json` | Created automatically in the repo. Stores the date, Telegram offset, who replied, the last send slot, and whether the thank-you was sent. Contains no tokens. |
 | `.github/workflows/reminder.yml` | GitHub Actions schedule. |
@@ -58,9 +61,11 @@ covers 2026 and 2027. It includes both national holidays and joint leave
 and
 [SKB 2027](https://setneg.go.id/baca/index/inilah_skb_3_menteri_libur_nasional_dan_cuti_bersama_2027).
 
-When the bot starts, it checks the current date in `Asia/Jakarta`. If the date
-is listed, it logs the holiday and exits before reading state, fetching
-Telegram updates, or sending anything.
+When the bot starts, it checks `holidays.json` and the weekday in `Asia/Jakarta`.
+On weekends or dates listed in `holidays.json`, evening reminders are skipped
+before reading state or Telegram updates. During the 08:00 WIB morning window,
+however, the bot still reads state and updates so Ilham can be notified about a
+missed previous workday even when today is a weekend or holiday.
 
 Update the file once a year when the next SKB is published. If the file is
 missing or invalid, the bot logs a warning and continues normally instead of
@@ -87,7 +92,7 @@ Current ranges for TA 2026/2027:
 On these dates the bot still reads state and Telegram updates and still sends
 to the group, but only **Ilham** is expected, named, and thanked. Nia can see
 the messages and reply if she wants, but her reply is not required. National
-holidays take precedence and still skip everyone.
+holidays and weekends still skip evening reminders for everyone.
 
 If `nia_off.json` is missing or invalid, the bot logs a warning and expects
 both people, so it fails open. Update the ranges when the next Kaldik is
@@ -99,9 +104,10 @@ national holidays and cuti bersama.
 GitHub Actions evaluates `cron` in UTC, so the schedule is written in UTC:
 
 ```
-30 9 * * 1-5          -> 16:30 WIB (first reminder)
-0,30 10-13 * * 1-5   -> 17:00, 17:30, 18:00, 18:30, 19:00, 19:30, 20:00, 20:30 WIB
-0 14 * * 1-5          -> 21:00 WIB (final reminder)
+0 1 * * *             -> 08:00 WIB daily (missed previous workday check)
+30 9 * * 1-5          -> 16:30 WIB Mon-Fri (first reminder)
+0,30 10-13 * * 1-5    -> 17:00, 17:30, 18:00, 18:30, 19:00, 19:30, 20:00, 20:30 WIB Mon-Fri
+0 14 * * 1-5          -> 21:00 WIB Mon-Fri (final reminder)
 ```
 
 The `timezone` option was tested but was not honoured on this repository, so explicit UTC is used instead. GitHub Actions schedules are best-effort and can be delayed or dropped during peak load.
@@ -124,12 +130,13 @@ endpoint every 30 minutes. A successful call returns `204 No Content`.
 | Body | `{"ref":"main","inputs":{"force":false,"dry_run":false}}` |
 | Timezone | `Asia/Jakarta` |
 
-Create three jobs with these crontab expressions:
+Create four jobs with these crontab expressions:
 
 ```
-30 16 * * 1-5         -> 16:30 WIB
-0,30 17-20 * * 1-5   -> 17:00-20:30 WIB, every 30 minutes
-0 21 * * 1-5         -> 21:00 WIB
+0 8 * * *            -> 08:00 WIB daily (missed previous workday check)
+30 16 * * 1-5        -> 16:30 WIB Mon-Fri
+0,30 17-20 * * 1-5   -> 17:00-20:30 WIB Mon-Fri, every 30 minutes
+0 21 * * 1-5         -> 21:00 WIB Mon-Fri
 ```
 
 The PAT must be a fine-grained token scoped to this repository with

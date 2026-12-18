@@ -1,12 +1,13 @@
 name: Attendance Reminder
 
 # GitHub Actions evaluates cron in UTC.
-# 09:30 UTC = 16:30 WIB (first reminder)
-# 10:00-13:30 UTC = 17:00-20:30 WIB (every 30 minutes)
-# 14:00 UTC = 21:00 WIB (final reminder)
-# 1-5 = Monday to Friday
+# 01:00 UTC = 08:00 WIB daily (missed previous workday check: Ilham runs even on holidays/weekends; Nia runs on her workdays)
+# 09:30 UTC = 16:30 WIB Mon-Fri (first reminder)
+# 10:00-13:30 UTC = 17:00-20:30 WIB Mon-Fri (every 30 minutes)
+# 14:00 UTC = 21:00 WIB Mon-Fri (final reminder)
 on:
   schedule:
+    - cron: "0 1 * * *"
     - cron: "30 9 * * 1-5"
     - cron: "0,30 10-13 * * 1-5"
     - cron: "0 14 * * 1-5"

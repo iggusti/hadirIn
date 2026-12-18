@@ -128,8 +128,7 @@ class AttendanceBotTests(unittest.TestCase):
             )
         return output.getvalue()
 
-    def test_national_holiday_skips_before_reading_state_or_telegram(self):
-        backend = FakeBackend()
+    def test_national_holiday_skips_evening_before_reading_state_or_telegram(self):
         config = make_config()
         with (
             mock.patch.object(bot, "read_state", side_effect=AssertionError("should not read state")),
@@ -143,7 +142,30 @@ class AttendanceBotTests(unittest.TestCase):
                 nia_off_path=self.nia_off_path,
             )
         self.assertIn("Hari Raya Natal", out.getvalue())
-        self.assertEqual(backend.sent_messages, [])
+
+        # At 08:00 on a national holiday (Fri 2026-12-25), Ilham is still checked
+        # against Thu 2026-12-24, while Nia is skipped until Mon 2026-12-28.
+        backend = FakeBackend(
+            initial_state={
+                "date": "2026-12-24",
+                "offset": 10,
+                "replied": [],
+                "last_sent": 1000,
+                "last_slot": 999000,
+                "reminded": True,
+                "thanked": False,
+            }
+        )
+        self._run_with_backend(backend, config, wib(2026, 12, 25, 8, 0))
+        self.assertEqual(len(backend.sent_messages), 1)
+        self.assertIn("Ilham", backend.sent_messages[0])
+        self.assertIn("Kamis, 24 Desember 2026", backend.sent_messages[0])
+
+        # Mon 2026-12-28 08:00: Nia gets notified for Thu 2026-12-24; Ilham is not re-notified.
+        self._run_with_backend(backend, config, wib(2026, 12, 28, 8, 0))
+        self.assertEqual(len(backend.sent_messages), 2)
+        self.assertIn("Nia", backend.sent_messages[1])
+        self.assertIn("Kamis, 24 Desember 2026", backend.sent_messages[1])
 
     def test_pre_window_run_does_not_skip_first_reminder_at_1630(self):
         backend = FakeBackend(
@@ -469,6 +491,245 @@ class AttendanceBotTests(unittest.TestCase):
                 bot.telegram(config, "getUpdates")
         self.assertNotIn("123:test-token", str(ctx.exception))
         self.assertIsNone(ctx.exception.__cause__)
+
+    def test_morning_check_notifies_only_absent_person_and_does_not_block_1630(self):
+        # 2026-12-17 (Thursday) -> Ilham absent, Nia present.
+        backend = FakeBackend(
+            initial_state={
+                "date": "2026-12-17",
+                "offset": 10,
+                "replied": ["Nia"],
+                "last_sent": 1000,
+                "last_slot": 999000,
+                "reminded": True,
+                "thanked": False,
+            }
+        )
+        config = make_config()
+
+        # 2026-12-18 (Friday) 08:00 WIB -> notify only Ilham in Indonesian.
+        self._run_with_backend(backend, config, wib(2026, 12, 18, 8, 0))
+        self.assertEqual(len(backend.sent_messages), 1)
+        self.assertIn("Ilham", backend.sent_messages[0])
+        self.assertNotIn("Nia", backend.sent_messages[0])
+        self.assertIn("Kamis, 17 Desember 2026", backend.sent_messages[0])
+        self.assertTrue(backend.state["morning_checked"])
+        self.assertFalse(backend.state["reminded"])
+
+        # Duplicate trigger at 08:15 WIB must not resend.
+        self._run_with_backend(backend, config, wib(2026, 12, 18, 8, 15))
+        self.assertEqual(len(backend.sent_messages), 1)
+
+        # At 16:30 WIB, first evening reminder must still come from FIRST_REMINDERS.
+        self._run_with_backend(backend, config, wib(2026, 12, 18, 16, 30))
+        self.assertEqual(len(backend.sent_messages), 2)
+        expected_first = bot.daily_pick(bot.FIRST_REMINDERS, "2026-12-18", "first").format(
+            who="Ilham, Nia"
+        )
+        self.assertEqual(backend.sent_messages[1], expected_first)
+
+    def test_morning_check_sends_separate_messages_when_both_missed(self):
+        backend = FakeBackend(
+            initial_state={
+                "date": "2026-12-17",
+                "offset": 10,
+                "replied": [],
+                "last_sent": 1000,
+                "last_slot": 999000,
+                "reminded": True,
+                "thanked": False,
+            }
+        )
+        config = make_config()
+        self._run_with_backend(backend, config, wib(2026, 12, 18, 8, 0))
+        self.assertEqual(len(backend.sent_messages), 2)
+        self.assertIn("Ilham", backend.sent_messages[0])
+        self.assertNotIn("Nia", backend.sent_messages[0])
+        self.assertIn("Nia", backend.sent_messages[1])
+        self.assertNotIn("Ilham", backend.sent_messages[1])
+
+    def test_morning_check_skips_nia_during_nia_off_and_checks_after_break(self):
+        # setUp has nia_off 2026-12-21 (Mon) .. 2026-12-23 (Wed).
+        # Fri 2026-12-18 had no replies.
+        backend = FakeBackend(
+            initial_state={
+                "date": "2026-12-18",
+                "offset": 10,
+                "replied": [],
+                "last_sent": 1000,
+                "last_slot": 999000,
+                "reminded": True,
+                "thanked": False,
+            }
+        )
+        config = make_config()
+
+        # Sat 2026-12-19 08:00: Ilham is notified for Fri 2026-12-18; Nia is skipped.
+        self._run_with_backend(backend, config, wib(2026, 12, 19, 8, 0))
+        self.assertEqual(len(backend.sent_messages), 1)
+        self.assertIn("Ilham", backend.sent_messages[0])
+        self.assertIn("Jumat, 18 Desember 2026", backend.sent_messages[0])
+
+        # Mon 2026-12-21 08:00 (Nia off): Ilham already notified on Sat, Nia is off -> nothing sent.
+        self._run_with_backend(backend, config, wib(2026, 12, 21, 8, 0))
+        self.assertEqual(len(backend.sent_messages), 1)
+
+        # Simulate Tue 22 & Wed 23 where Ilham replied.
+        backend.state["history"]["2026-12-21"] = {"replied": ["Ilham"]}
+        backend.state["history"]["2026-12-22"] = {"replied": ["Ilham"]}
+        backend.state["date"] = "2026-12-23"
+        backend.state["replied"] = ["Ilham"]
+
+        # Thu 2026-12-24 08:00 (first Nia workday after break):
+        # Ilham attended 2026-12-23; Nia's last workday was 2026-12-18 and she missed it.
+        self._run_with_backend(backend, config, wib(2026, 12, 24, 8, 0))
+        self.assertEqual(len(backend.sent_messages), 2)
+        self.assertIn("Nia", backend.sent_messages[1])
+        self.assertIn("Jumat, 18 Desember 2026", backend.sent_messages[1])
+
+    def test_morning_check_late_reply_until_midnight_counts_for_yesterday(self):
+        late_reply_ts = int(wib(2026, 12, 17, 22, 45).timestamp())
+        morning_chat_ts = int(wib(2026, 12, 18, 7, 30).timestamp())
+        backend = FakeBackend(
+            initial_state={
+                "date": "2026-12-17",
+                "offset": 1,
+                "replied": [],
+                "last_sent": 1000,
+                "last_slot": 999000,
+                "reminded": True,
+                "thanked": False,
+            },
+            update_pages=[
+                [
+                    {
+                        "update_id": 1,
+                        "message": {
+                            "chat": {"id": -100999},
+                            "from": {"id": 101, "is_bot": False},
+                            "date": late_reply_ts,
+                            "text": "baru sempat absen",
+                        },
+                    },
+                    {
+                        "update_id": 2,
+                        "message": {
+                            "chat": {"id": -100999},
+                            "from": {"id": 202, "is_bot": False},
+                            "date": morning_chat_ts,
+                            "text": "selamat pagi",
+                        },
+                    },
+                ]
+            ],
+        )
+        config = make_config()
+        self._run_with_backend(backend, config, wib(2026, 12, 18, 8, 0))
+
+        # Ilham's 22:45 reply counts for 2026-12-17; Nia's 07:30 chat does NOT.
+        self.assertEqual(backend.state["history"]["2026-12-17"]["replied"], ["Ilham"])
+        self.assertEqual(backend.state["replied"], [])
+        self.assertEqual(len(backend.sent_messages), 1)
+        self.assertIn("Nia", backend.sent_messages[0])
+        self.assertNotIn("Ilham", backend.sent_messages[0])
+
+    def test_friday_missed_notifies_ilham_on_saturday_and_nia_on_monday(self):
+        # Fri 2026-12-18 (normal weekday) -> neither replied.
+        backend = FakeBackend(
+            initial_state={
+                "date": "2026-12-18",
+                "offset": 10,
+                "replied": [],
+                "last_sent": 1000,
+                "last_slot": 999000,
+                "reminded": True,
+                "thanked": False,
+            }
+        )
+        config = make_config()
+
+        # Sat 2026-12-19 08:00: Ilham is reminded for Fri 2026-12-18; Nia is NOT.
+        self._run_with_backend(backend, config, wib(2026, 12, 19, 8, 0))
+        self.assertEqual(len(backend.sent_messages), 1)
+        self.assertIn("Ilham", backend.sent_messages[0])
+        self.assertIn("Jumat, 18 Desember 2026", backend.sent_messages[0])
+
+        # Sat 2026-12-19 16:30: weekend evening skips before reading state/Telegram.
+        with (
+            mock.patch.object(bot, "read_state", side_effect=AssertionError("should not read state")),
+            mock.patch.object(bot, "telegram", side_effect=AssertionError("should not call telegram")),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            bot.run(
+                config,
+                now=wib(2026, 12, 19, 16, 30),
+                holiday_path=self.holiday_path,
+                nia_off_path=self.nia_off_path,
+            )
+        self.assertIn("weekend", out.getvalue())
+
+        # Sun 2026-12-20 08:00: Ilham must NOT be re-notified; Nia still skipped.
+        self._run_with_backend(backend, config, wib(2026, 12, 20, 8, 0))
+        self.assertEqual(len(backend.sent_messages), 1)
+
+        # Mon 2026-12-21 08:00 on a normal Monday (without nia_off):
+        # Nia is notified for Fri 2026-12-18; Ilham is NOT re-notified.
+        normal_nia_off_path = os.path.join(self.temp_dir.name, "no_nia_off.json")
+        with open(normal_nia_off_path, "w", encoding="utf-8") as handle:
+            json.dump({"ranges": []}, handle)
+        with (
+            mock.patch.object(bot, "read_state", side_effect=backend.read_state),
+            mock.patch.object(bot, "write_state", side_effect=backend.write_state),
+            mock.patch.object(bot, "telegram", side_effect=backend.telegram),
+            redirect_stdout(io.StringIO()),
+        ):
+            bot.run(
+                config,
+                now=wib(2026, 12, 21, 8, 0),
+                holiday_path=self.holiday_path,
+                nia_off_path=normal_nia_off_path,
+            )
+        self.assertEqual(len(backend.sent_messages), 2)
+        self.assertIn("Nia", backend.sent_messages[1])
+        self.assertIn("Jumat, 18 Desember 2026", backend.sent_messages[1])
+
+    def test_morning_check_skips_missing_history(self):
+        # 2026-12-25 (Fri) is national holiday in setUp.
+        # On Mon 2026-12-28 08:00, missing 2026-12-24 in history -> no alarm.
+        backend = FakeBackend(
+            initial_state={
+                "date": "2026-12-23",
+                "offset": 10,
+                "replied": ["Ilham", "Nia"],
+                "last_sent": 1000,
+                "last_slot": 999000,
+                "reminded": True,
+                "thanked": True,
+            }
+        )
+        config = make_config()
+        self._run_with_backend(backend, config, wib(2026, 12, 28, 8, 0))
+        self.assertEqual(backend.sent_messages, [])
+
+    def test_morning_check_does_not_run_on_force_in_afternoon(self):
+        # FORCE=true at 14:00 on a weekday must not trigger the 08:00 missed check.
+        backend2 = FakeBackend(
+            initial_state={
+                "date": "2026-12-17",
+                "offset": 10,
+                "replied": [],
+                "last_sent": 1000,
+                "last_slot": 999000,
+                "reminded": True,
+                "thanked": False,
+            }
+        )
+        self._run_with_backend(backend2, make_config(force=True), wib(2026, 12, 18, 14, 0))
+        self.assertEqual(len(backend2.sent_messages), 1)
+        self.assertIn(
+            backend2.sent_messages[0],
+            [item.format(who="Ilham, Nia") for item in bot.FIRST_REMINDERS],
+        )
 
 
 if __name__ == "__main__":

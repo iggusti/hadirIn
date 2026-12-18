@@ -1,10 +1,14 @@
 """Attendance reminder bot with 30-minute escalation for Ilham and Nia.
 
-Runs through GitHub Actions between 16:30 and 21:00 WIB, Monday to Friday.
-Indonesian national holidays and joint leave days are skipped. On Nia's
-school-holiday dates, only Ilham is expected and reminded.
-State (who replied, Telegram update offset, last send slot) is stored in
-state.json in the same repository.
+Runs through GitHub Actions daily at 08:00 WIB (missed previous workday check)
+and Monday to Friday between 16:30 and 21:00 WIB (daily check-in reminders).
+Both Ilham and Nia work Monday to Friday, excluding Indonesian national
+holidays and joint leave days (plus Nia's school-holiday dates for Nia).
+At 08:00 WIB, Ilham's missed-attendance check runs even on holidays/weekends
+(e.g., Saturday 08:00 after a missed Friday), while Nia's missed-attendance
+check runs only on Nia's working days.
+State (who replied, recent daily history, missed-notification markers, Telegram
+update offset, last send slot) is stored in state.json in the same repository.
 """
 
 import base64
@@ -31,12 +35,39 @@ NIA_OFF_FILE = "nia_off.json"
 
 START_HOUR, START_MINUTE = 16, 30
 END_HOUR, END_MINUTE = 21, 30  # final 21:00 slot, with grace for late triggers
+MORNING_START_HOUR, MORNING_START_MINUTE = 8, 0
+MORNING_END_HOUR, MORNING_END_MINUTE = 8, 30
 SLOT_SECONDS = 30 * 60  # at most one reminder per 30-minute slot
-WINDOW_EARLY_GRACE_SECONDS = 2 * 60  # accept triggers up to 2 min before 16:30
+WINDOW_EARLY_GRACE_SECONDS = 2 * 60  # accept triggers up to 2 min before window start
 SLOT_TOLERANCE_SECONDS = 2 * 60  # avoid skipping a slot on early cron jitter
 REPLY_EARLY_MINUTES = 30  # count replies starting from 16:00 WIB
+HISTORY_RETENTION_DAYS = 60  # keep enough days across multi-week school breaks
 MAX_API_ATTEMPTS = 4
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+
+INDONESIAN_DAYS = (
+    "Senin",
+    "Selasa",
+    "Rabu",
+    "Kamis",
+    "Jumat",
+    "Sabtu",
+    "Minggu",
+)
+INDONESIAN_MONTHS = (
+    "Januari",
+    "Februari",
+    "Maret",
+    "April",
+    "Mei",
+    "Juni",
+    "Juli",
+    "Agustus",
+    "September",
+    "Oktober",
+    "November",
+    "Desember",
+)
 
 FIRST_REMINDERS = [
     # English
@@ -146,8 +177,8 @@ THANK_YOU_MESSAGES = [
     "✅ الحضور مكتمل!\n\nشكرًا لكما، إلهام ونيا. ممتنون لكما — نتمنى لكما أمسية سعيدة 💫",
 ]
 
-# Used only on Nia's school-holiday dates, when Ilham is the only person
-# expected. These messages name Ilham alone so Nia is not asked to reply.
+# Used on Nia's school-holiday dates, when Ilham is the only person expected.
+# These messages name Ilham alone so Nia is not asked to reply.
 THANK_YOU_SOLO_MESSAGES = [
     # English
     "✅ You’re all set!\n\nThank you, Ilham — really appreciate the check-in. Have a lovely rest of your day!",
@@ -182,6 +213,17 @@ THANK_YOU_SOLO_MESSAGES = [
     "✅ كل شيء تمام!\n\nشكرًا لك، إلهام، على الرد السريع. نتمنى لك أمسية مليئة بالراحة 💛",
     "✅ تمّ!\n\nشكرًا إلهام، سعدنا بتسجيل حضورك اليوم. نتمنى لك أمسية لطيفة وجميلة 🌼",
     "✅ الحضور مكتمل!\n\nشكرًا لك، إلهام. ممتنون لك — نتمنى لك أمسية سعيدة 💫",
+]
+
+MISSED_REMINDERS = [
+    "⚠️ Pengingat kehadiran terlewat\n\nSelamat pagi {who}, tercatat pada hari kerja terakhir ({date}) kamu belum melakukan check-in. Mohon segera konfirmasi untuk kehadiran yang terlewat ya 🙏",
+    "⏰ Pengingat pagi & konfirmasi absen\n\nHai {who}, semoga pagimu menyenangkan! Pada {date} belum ada konfirmasi check-in darimu. Yuk segera konfirmasi kehadiran yang terlewat ya ✅",
+    "📋 Konfirmasi kehadiran terlewat\n\nHalo {who}, selamat pagi. Terlihat pada {date} kamu belum check-in di hari kerja terakhir — mohon segera lakukan konfirmasi kehadiran yang terlewat ya 💛",
+    "⚠️ Info kehadiran belum tercatat\n\nSelamat pagi {who}, pada {date} kemarin absenmu belum tercatat di grup. Jangan lupa segera konfirmasi untuk kehadiran yang terlewat ya 🙏",
+    "⏰ Pengingat lembut pagi ini\n\nHai {who}, semoga harimu lancar! Tercatat kamu belum check-in pada {date}. Mohon segera konfirmasi kehadiran yang terlewat ya 🌼",
+    "📋 Catatan kehadiran terlewat\n\nHalo {who}, selamat pagi. Pada hari kerja terakhir ({date}) belum ada balasan check-in darimu. Tolong segera konfirmasi kehadiran yang terlewat ya ✅",
+    "⚠️ Jangan lupa konfirmasi absen\n\nSelamat pagi {who}, cek ulang ya — pada {date} kehadiranmu belum terkonfirmasi. Yuk segera konfirmasi untuk kehadiran yang terlewat 🙏",
+    "⏰ Sapaan pagi & pengingat absen\n\nHai {who}, semoga pagi ini penuh semangat! Di hari kerja terakhir ({date}) kamu belum sempat check-in. Mohon segera konfirmasi kehadiran yang terlewat ya 💫",
 ]
 
 
@@ -352,6 +394,39 @@ def nia_off_reason(today, ranges):
     return None
 
 
+def nia_day_off_reason(today_date, holidays, nia_off_ranges):
+    """Return why Nia is off on today_date (holiday, weekend, or school break), or None."""
+    holiday = holidays.get(today_date.isoformat())
+    if holiday:
+        if isinstance(holiday, dict):
+            return str(holiday.get("name") or "Holiday")
+        return str(holiday)
+    if today_date.weekday() >= 5:
+        return "Weekend"
+    return nia_off_reason(today_date, nia_off_ranges)
+
+
+def last_workday(today_date, holidays=None, nia_off_ranges=None, max_lookback_days=120):
+    """Return the most recent working date before today_date, or None."""
+    for offset in range(1, max_lookback_days + 1):
+        candidate = today_date - dt.timedelta(days=offset)
+        if candidate.weekday() >= 5:
+            continue
+        if holidays and candidate.isoformat() in holidays:
+            continue
+        if nia_off_ranges is not None and nia_off_reason(candidate, nia_off_ranges):
+            continue
+        return candidate
+    return None
+
+
+def format_indonesian_date(date_obj):
+    """Format a date in Indonesian without relying on system locale."""
+    day_name = INDONESIAN_DAYS[date_obj.weekday()]
+    month_name = INDONESIAN_MONTHS[date_obj.month - 1]
+    return f"{day_name}, {date_obj.day} {month_name} {date_obj.year}"
+
+
 def _retry_delay(attempt, retry_after=None):
     if retry_after is not None:
         return min(int(retry_after) + 1, 30)
@@ -425,19 +500,42 @@ def github(config, method, path, payload=None):
             ) from None
 
 
+def _empty_day_state(today, offset=0, history=None, missed_notified=None):
+    return {
+        "date": today,
+        "offset": offset,
+        "replied": [],
+        "last_sent": 0,
+        "last_slot": -1,
+        "reminded": False,
+        "last_followup": None,
+        "thanked": False,
+        "morning_checked": False,
+        "missed_notified": missed_notified if missed_notified is not None else {},
+        "history": history if history is not None else {},
+    }
+
+
+def _prune_history(history, today_date):
+    cutoff = today_date - dt.timedelta(days=HISTORY_RETENTION_DAYS)
+    pruned = {}
+    for date_str, entry in history.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            entry_date = dt.date.fromisoformat(date_str)
+        except ValueError:
+            continue
+        if entry_date >= cutoff:
+            replied = entry.get("replied")
+            pruned[date_str] = {"replied": list(replied) if isinstance(replied, list) else []}
+    return pruned
+
+
 def read_state(config):
     file_info = github(config, "GET", f"contents/{STATE_FILE}")
     if not file_info:
-        return {
-            "date": "",
-            "offset": 0,
-            "replied": [],
-            "last_sent": 0,
-            "last_slot": -1,
-            "reminded": False,
-            "last_followup": None,
-            "thanked": False,
-        }, None
+        return _empty_day_state(""), None
     state = json.loads(base64.b64decode(file_info["content"]).decode())
     return state, file_info["sha"]
 
@@ -478,16 +576,32 @@ def fetch_updates(config, offset):
     return all_updates, next_offset
 
 
-def process_updates(updates, config, state, now):
-    """Record check-in replies and /off or /status commands from updates."""
-    midnight_ts = dt.datetime.combine(
-        now.date(), dt.time(0, 0), tzinfo=WIB
-    ).timestamp()
-    reply_start_ts = (
-        dt.datetime.combine(now.date(), dt.time(START_HOUR, START_MINUTE), tzinfo=WIB)
+def _record_replied(replied_list, name):
+    if name not in replied_list:
+        replied_list.append(name)
+
+
+def _reply_window_start_ts(date_obj):
+    return (
+        dt.datetime.combine(date_obj, dt.time(START_HOUR, START_MINUTE), tzinfo=WIB)
         - dt.timedelta(minutes=REPLY_EARLY_MINUTES)
     ).timestamp()
+
+
+def _parse_command(text):
+    if not text.startswith("/"):
+        return None, ""
+    parts = text.split(maxsplit=1)
+    command = parts[0].split("@")[0].lower()
+    arg = parts[1].strip().lower() if len(parts) > 1 else ""
+    return command, arg
+
+
+def process_updates(updates, config, state, now):
+    """Record check-in replies and /off or /status commands from updates."""
+    today_date = now.date()
     name_lookup = {name.lower(): name for name in config.all_people}
+    history = state.get("history") if isinstance(state.get("history"), dict) else {}
     status_requested = False
 
     for item in updates:
@@ -506,25 +620,34 @@ def process_updates(updates, config, state, now):
             continue
 
         msg_ts = message.get("date", 0)
+        if msg_ts <= 0:
+            continue
+        msg_date_obj = dt.datetime.fromtimestamp(msg_ts, WIB).date()
+        if msg_date_obj == today_date:
+            target_replied = state["replied"]
+            allow_status = is_new_message
+        elif msg_date_obj < today_date:
+            day_record = history.get(msg_date_obj.isoformat())
+            if not isinstance(day_record, dict):
+                continue
+            target_replied = day_record.setdefault("replied", [])
+            allow_status = False
+        else:
+            continue
+
         text = (message.get("text") or "").strip()
-
-        if text.startswith("/"):
-            parts = text.split(maxsplit=1)
-            command = parts[0].split("@")[0].lower()
-            if command in {"/off", "/cuti", "/izin"} and msg_ts >= midnight_ts:
-                target = sender_name
-                if len(parts) > 1:
-                    candidate = parts[1].strip().lower()
-                    target = name_lookup.get(candidate, target)
-                if target not in state["replied"]:
-                    state["replied"].append(target)
-                continue
-            if command == "/status" and msg_ts >= midnight_ts and is_new_message:
+        command, arg = _parse_command(text)
+        if command in {"/off", "/cuti", "/izin"}:
+            target = name_lookup.get(arg, sender_name) if arg else sender_name
+            _record_replied(target_replied, target)
+            continue
+        if command == "/status":
+            if allow_status:
                 status_requested = True
-                continue
+            continue
 
-        if msg_ts >= reply_start_ts and sender_name not in state["replied"]:
-            state["replied"].append(sender_name)
+        if msg_ts >= _reply_window_start_ts(msg_date_obj):
+            _record_replied(target_replied, sender_name)
 
     return status_requested
 
@@ -549,9 +672,22 @@ def run(config, now=None, holiday_path=None, nia_off_path=None, rng=None):
     now = now or dt.datetime.now(WIB)
     today = now.date().isoformat()
 
+    morning_start_dt = dt.datetime.combine(
+        now.date(), dt.time(MORNING_START_HOUR, MORNING_START_MINUTE), tzinfo=WIB
+    ) - dt.timedelta(seconds=WINDOW_EARLY_GRACE_SECONDS)
+    morning_end_dt = dt.datetime.combine(
+        now.date(), dt.time(MORNING_END_HOUR, MORNING_END_MINUTE), tzinfo=WIB
+    )
+    in_morning_window = morning_start_dt <= now < morning_end_dt
+
     holidays = load_holidays(today=now.date(), path=holiday_path)
     holiday = holidays.get(today)
-    if holiday:
+    is_weekend = now.weekday() >= 5
+
+    # Evening check-in skips weekends and national holidays completely.
+    # At 08:00 WIB, we still run so Ilham can be notified after a missed workday
+    # even when today is a weekend or national holiday.
+    if holiday and not in_morning_window:
         if isinstance(holiday, dict):
             kind = holiday.get("type", "holiday").replace("_", " ")
             name = holiday.get("name", "Holiday")
@@ -559,27 +695,44 @@ def run(config, now=None, holiday_path=None, nia_off_path=None, rng=None):
             kind, name = "holiday", str(holiday)
         print(f"{now:%Y-%m-%d %H:%M WIB} | {kind}: {name} | skipped, no reminders sent")
         return
+    if is_weekend and not in_morning_window and not config.force:
+        print(f"{now:%Y-%m-%d %H:%M WIB} | weekend | skipped, no reminders sent")
+        return
 
-    # National holidays skip everyone. On Nia's school holidays, Ilham still
-    # receives reminders; Nia is simply not expected or named.
     nia_off_ranges = load_nia_off(today=now.date(), path=nia_off_path)
-    nia_off = nia_off_reason(now.date(), nia_off_ranges)
+
+    # On Nia's school holidays (and holidays/weekends), Nia is off; on normal
+    # weekdays both Ilham and Nia are expected.
+    nia_off = nia_day_off_reason(now.date(), holidays, nia_off_ranges)
     expected = ["Ilham"] if nia_off else config.all_people
 
     state, sha = read_state(config)
     original_state = copy.deepcopy(state)
 
     if state.get("date") != today:
-        state = {
-            "date": today,
-            "offset": state.get("offset", 0),
-            "replied": [],
-            "last_sent": 0,
-            "last_slot": -1,
-            "reminded": False,
-            "last_followup": None,
-            "thanked": False,
-        }
+        history = _prune_history(
+            state.get("history") if isinstance(state.get("history"), dict) else {},
+            now.date(),
+        )
+        prev_date = state.get("date")
+        if prev_date:
+            try:
+                dt.date.fromisoformat(prev_date)
+                history[prev_date] = {"replied": list(state.get("replied", []))}
+                history = _prune_history(history, now.date())
+            except ValueError:
+                pass
+        prev_missed = (
+            dict(state.get("missed_notified"))
+            if isinstance(state.get("missed_notified"), dict)
+            else {}
+        )
+        state = _empty_day_state(
+            today,
+            offset=state.get("offset", 0),
+            history=history,
+            missed_notified=prev_missed,
+        )
 
     updates, next_offset = fetch_updates(config, state.get("offset", 0))
     if not config.dry_run:
@@ -599,6 +752,8 @@ def run(config, now=None, holiday_path=None, nia_off_path=None, rng=None):
     slot = raw_slot if config.force else min(raw_slot, final_slot)
     slot_ready = slot > state.get("last_slot", -1)
 
+    morning_ready = not state.get("morning_checked", False) or config.force
+
     start_dt = dt.datetime.combine(
         now.date(), dt.time(START_HOUR, START_MINUTE), tzinfo=WIB
     ) - dt.timedelta(seconds=WINDOW_EARLY_GRACE_SECONDS)
@@ -606,7 +761,7 @@ def run(config, now=None, holiday_path=None, nia_off_path=None, rng=None):
         now.date(), dt.time(END_HOUR, END_MINUTE), tzinfo=WIB
     )
     in_window = start_dt <= now < end_dt
-    allowed = in_window or config.force
+    allowed = (in_window or config.force) and not holiday and (not is_weekend or config.force)
 
     already_reminded = state.get("reminded", bool(state.get("last_sent", 0)))
     actions = []
@@ -618,6 +773,51 @@ def run(config, now=None, holiday_path=None, nia_off_path=None, rng=None):
                 expected, state["replied"], pending, nia_off
             )
             telegram(config, "sendMessage", {"chat_id": config.chat_id, "text": status_text})
+
+    if in_morning_window and morning_ready:
+        history = state.get("history") if isinstance(state.get("history"), dict) else {}
+        missed_notified = (
+            state.get("missed_notified")
+            if isinstance(state.get("missed_notified"), dict)
+            else {}
+        )
+        checks = [
+            ("Ilham", last_workday(now.date(), holidays=holidays)),
+        ]
+        if not nia_off:
+            checks.append(
+                (
+                    "Nia",
+                    last_workday(
+                        now.date(), holidays=holidays, nia_off_ranges=nia_off_ranges
+                    ),
+                )
+            )
+        for person, prev_workday in checks:
+            if not prev_workday:
+                continue
+            prev_date_str = prev_workday.isoformat()
+            if missed_notified.get(person) == prev_date_str:
+                continue
+            prev_record = history.get(prev_date_str)
+            if not isinstance(prev_record, dict):
+                continue
+            prev_replied = prev_record.get("replied") or []
+            if person not in prev_replied:
+                actions.append(f"missed_{person.lower()}")
+                if not config.dry_run:
+                    text = daily_pick(
+                        MISSED_REMINDERS, today, f"missed:{person}"
+                    ).format(who=person, date=format_indonesian_date(prev_workday))
+                    telegram(
+                        config,
+                        "sendMessage",
+                        {"chat_id": config.chat_id, "text": text},
+                    )
+                    missed_notified[person] = prev_date_str
+        if not config.dry_run:
+            state["missed_notified"] = missed_notified
+            state["morning_checked"] = True
 
     if pending and (slot_ready or config.force) and allowed:
         who = ", ".join(pending)
