@@ -162,9 +162,10 @@ The workflow uses the built-in `GITHUB_TOKEN` with `contents: write` permission 
 
 Open the **Actions** tab, select **Attendance Reminder**, then click **Run workflow**.
 
-Two optional inputs are available:
+Three optional inputs are available:
 
-- `force`: send even outside 16:30-21:30 WIB or within the same 30-minute slot.
+- `force`: send even outside 16:30-21:30 WIB or bypass slot/morning deduplication.
+- `morning_check`: run the 08:00 WIB missed-attendance check even outside 07:58-09:30 WIB.
 - `dry_run`: exercise the logic without sending messages or changing state.
 
 Manual runs outside the reminder window are skipped by default. Reminders are limited to at most one per 30-minute slot, so duplicate triggers in the same slot do not send twice. A new slot always sends again if somebody is still pending.

@@ -36,7 +36,7 @@ NIA_OFF_FILE = "nia_off.json"
 START_HOUR, START_MINUTE = 16, 30
 END_HOUR, END_MINUTE = 21, 30  # final 21:00 slot, with grace for late triggers
 MORNING_START_HOUR, MORNING_START_MINUTE = 8, 0
-MORNING_END_HOUR, MORNING_END_MINUTE = 8, 30
+MORNING_END_HOUR, MORNING_END_MINUTE = 9, 30  # 90-min grace for GitHub Actions delays
 SLOT_SECONDS = 30 * 60  # at most one reminder per 30-minute slot
 WINDOW_EARLY_GRACE_SECONDS = 2 * 60  # accept triggers up to 2 min before window start
 SLOT_TOLERANCE_SECONDS = 2 * 60  # avoid skipping a slot on early cron jitter
@@ -240,6 +240,7 @@ class Config:
     repo: str
     dry_run: bool = False
     force: bool = False
+    morning_check: bool = False
 
     @property
     def people(self):
@@ -299,6 +300,7 @@ def load_config(env=None):
         repo=env["REPO"],
         dry_run=env_flag("DRY_RUN", env),
         force=env_flag("FORCE", env),
+        morning_check=env_flag("MORNING_CHECK", env),
     )
 
 
@@ -447,7 +449,10 @@ def telegram(config, method, params=None):
                 raise RuntimeError(f"Telegram {method} returned ok=false: {desc}")
             return payload
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode(errors="replace")
+            try:
+                body = exc.read().decode(errors="replace")
+            finally:
+                exc.close()
             if exc.code in RETRYABLE_HTTP_CODES and attempt < MAX_API_ATTEMPTS - 1:
                 retry_after = None
                 if exc.code == 429:
@@ -482,9 +487,12 @@ def github(config, method, path, payload=None):
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
-            if exc.code == 404 and method == "GET":
-                return None
-            body = exc.read().decode(errors="replace")
+            try:
+                if exc.code == 404 and method == "GET":
+                    return None
+                body = exc.read().decode(errors="replace")
+            finally:
+                exc.close()
             if exc.code in RETRYABLE_HTTP_CODES and attempt < MAX_API_ATTEMPTS - 1:
                 time.sleep(_retry_delay(attempt))
                 continue
@@ -679,15 +687,16 @@ def run(config, now=None, holiday_path=None, nia_off_path=None, rng=None):
         now.date(), dt.time(MORNING_END_HOUR, MORNING_END_MINUTE), tzinfo=WIB
     )
     in_morning_window = morning_start_dt <= now < morning_end_dt
+    morning_allowed = in_morning_window or config.morning_check
 
     holidays = load_holidays(today=now.date(), path=holiday_path)
     holiday = holidays.get(today)
     is_weekend = now.weekday() >= 5
 
     # Evening check-in skips weekends and national holidays completely.
-    # At 08:00 WIB, we still run so Ilham can be notified after a missed workday
-    # even when today is a weekend or national holiday.
-    if holiday and not in_morning_window:
+    # At 08:00 WIB (or with MORNING_CHECK=true), we still run so Ilham can be
+    # notified after a missed workday even when today is a weekend or holiday.
+    if holiday and not morning_allowed:
         if isinstance(holiday, dict):
             kind = holiday.get("type", "holiday").replace("_", " ")
             name = holiday.get("name", "Holiday")
@@ -695,7 +704,7 @@ def run(config, now=None, holiday_path=None, nia_off_path=None, rng=None):
             kind, name = "holiday", str(holiday)
         print(f"{now:%Y-%m-%d %H:%M WIB} | {kind}: {name} | skipped, no reminders sent")
         return
-    if is_weekend and not in_morning_window and not config.force:
+    if is_weekend and not morning_allowed and not config.force:
         print(f"{now:%Y-%m-%d %H:%M WIB} | weekend | skipped, no reminders sent")
         return
 
@@ -766,95 +775,98 @@ def run(config, now=None, holiday_path=None, nia_off_path=None, rng=None):
     already_reminded = state.get("reminded", bool(state.get("last_sent", 0)))
     actions = []
 
-    if status_requested:
-        actions.append("status")
-        if not config.dry_run:
-            status_text = format_status_message(
-                expected, state["replied"], pending, nia_off
-            )
-            telegram(config, "sendMessage", {"chat_id": config.chat_id, "text": status_text})
-
-    if in_morning_window and morning_ready:
-        history = state.get("history") if isinstance(state.get("history"), dict) else {}
-        missed_notified = (
-            state.get("missed_notified")
-            if isinstance(state.get("missed_notified"), dict)
-            else {}
-        )
-        checks = [
-            ("Ilham", last_workday(now.date(), holidays=holidays)),
-        ]
-        if not nia_off:
-            checks.append(
-                (
-                    "Nia",
-                    last_workday(
-                        now.date(), holidays=holidays, nia_off_ranges=nia_off_ranges
-                    ),
+    try:
+        if status_requested:
+            actions.append("status")
+            if not config.dry_run:
+                status_text = format_status_message(
+                    expected, state["replied"], pending, nia_off
                 )
+                telegram(config, "sendMessage", {"chat_id": config.chat_id, "text": status_text})
+
+        if morning_allowed and morning_ready:
+            history = state.get("history") if isinstance(state.get("history"), dict) else {}
+            missed_notified = (
+                state.get("missed_notified")
+                if isinstance(state.get("missed_notified"), dict)
+                else {}
             )
-        for person, prev_workday in checks:
-            if not prev_workday:
-                continue
-            prev_date_str = prev_workday.isoformat()
-            if missed_notified.get(person) == prev_date_str:
-                continue
-            prev_record = history.get(prev_date_str)
-            if not isinstance(prev_record, dict):
-                continue
-            prev_replied = prev_record.get("replied") or []
-            if person not in prev_replied:
-                actions.append(f"missed_{person.lower()}")
-                if not config.dry_run:
-                    text = daily_pick(
-                        MISSED_REMINDERS, today, f"missed:{person}"
-                    ).format(who=person, date=format_indonesian_date(prev_workday))
-                    telegram(
-                        config,
-                        "sendMessage",
-                        {"chat_id": config.chat_id, "text": text},
+            checks = [
+                ("Ilham", last_workday(now.date(), holidays=holidays)),
+            ]
+            if not nia_off:
+                checks.append(
+                    (
+                        "Nia",
+                        last_workday(
+                            now.date(), holidays=holidays, nia_off_ranges=nia_off_ranges
+                        ),
                     )
-                    missed_notified[person] = prev_date_str
-        if not config.dry_run:
-            state["missed_notified"] = missed_notified
-            state["morning_checked"] = True
+                )
+            for person, prev_workday in checks:
+                if not prev_workday:
+                    continue
+                prev_date_str = prev_workday.isoformat()
+                if not config.force and missed_notified.get(person) == prev_date_str:
+                    continue
+                prev_record = history.get(prev_date_str)
+                if not isinstance(prev_record, dict):
+                    continue
+                prev_replied = prev_record.get("replied") or []
+                if person not in prev_replied:
+                    actions.append(f"missed_{person.lower()}")
+                    if not config.dry_run:
+                        text = daily_pick(
+                            MISSED_REMINDERS, today, f"missed:{person}"
+                        ).format(who=person, date=format_indonesian_date(prev_workday))
+                        telegram(
+                            config,
+                            "sendMessage",
+                            {"chat_id": config.chat_id, "text": text},
+                        )
+                        missed_notified[person] = prev_date_str
+                        state["missed_notified"] = missed_notified
+            if not config.dry_run:
+                state["missed_notified"] = missed_notified
+                state["morning_checked"] = True
 
-    if pending and (slot_ready or config.force) and allowed:
-        who = ", ".join(pending)
-        if not already_reminded:
-            text = daily_pick(FIRST_REMINDERS, today, "first").format(who=who)
-            action = "first_reminder"
-            followup_idx = None
-        else:
-            followup_idx, template = pick_followup(
-                FOLLOWUP_REMINDERS, state.get("last_followup"), rng=rng
-            )
-            text = template.format(who=who)
-            action = "followup_reminder"
-        actions.append(action)
-        if not config.dry_run:
-            telegram(config, "sendMessage", {"chat_id": config.chat_id, "text": text})
-            state["last_sent"] = now.timestamp()
-            state["last_slot"] = slot
-            state["reminded"] = True
-            if followup_idx is not None:
-                state["last_followup"] = followup_idx
+        if pending and (slot_ready or config.force) and allowed:
+            who = ", ".join(pending)
+            if not already_reminded:
+                text = daily_pick(FIRST_REMINDERS, today, "first").format(who=who)
+                action = "first_reminder"
+                followup_idx = None
+            else:
+                followup_idx, template = pick_followup(
+                    FOLLOWUP_REMINDERS, state.get("last_followup"), rng=rng
+                )
+                text = template.format(who=who)
+                action = "followup_reminder"
+            actions.append(action)
+            if not config.dry_run:
+                telegram(config, "sendMessage", {"chat_id": config.chat_id, "text": text})
+                state["last_sent"] = now.timestamp()
+                state["last_slot"] = slot
+                state["reminded"] = True
+                if followup_idx is not None:
+                    state["last_followup"] = followup_idx
 
-    just_completed = not pending and not state.get("thanked", False)
-    if just_completed and allowed:
-        if nia_off:
-            text = daily_pick(THANK_YOU_SOLO_MESSAGES, today, "thanks_solo")
-        else:
-            text = daily_pick(THANK_YOU_MESSAGES, today, "thanks")
-        actions.append("thank_you")
-        if not config.dry_run:
-            telegram(config, "sendMessage", {"chat_id": config.chat_id, "text": text})
-            state["thanked"] = True
-            state["last_sent"] = now.timestamp()
-            state["last_slot"] = slot
-
-    if not config.dry_run and state != original_state:
-        write_state(config, state, sha)
+        just_completed = not pending and not state.get("thanked", False)
+        if just_completed and allowed:
+            if nia_off:
+                text = daily_pick(THANK_YOU_SOLO_MESSAGES, today, "thanks_solo")
+            else:
+                text = daily_pick(THANK_YOU_MESSAGES, today, "thanks")
+            actions.append("thank_you")
+            if not config.dry_run:
+                telegram(config, "sendMessage", {"chat_id": config.chat_id, "text": text})
+                state["thanked"] = True
+                state["last_sent"] = now.timestamp()
+                state["last_slot"] = slot
+    finally:
+        # Persist any offset or partially completed sends even if a later API call fails.
+        if not config.dry_run and state != original_state:
+            write_state(config, state, sha)
 
     sent = bool(actions) and not config.dry_run
     action_label = ",".join(actions) if actions else "-"

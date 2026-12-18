@@ -14,7 +14,11 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Send even outside 16:30-21:30 WIB or within the same slot"
+        description: "Send even outside 16:30-21:30 WIB or bypass slot/morning deduplication"
+        type: boolean
+        default: false
+      morning_check:
+        description: "Run the 08:00 WIB missed-attendance check even outside 07:58-09:30 WIB"
         type: boolean
         default: false
       dry_run:
@@ -49,5 +53,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           FORCE: ${{ inputs.force }}
+          MORNING_CHECK: ${{ inputs.morning_check }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: python attendance_bot.py

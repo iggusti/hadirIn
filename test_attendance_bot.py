@@ -14,7 +14,7 @@ from unittest import mock
 import attendance_bot as bot
 
 
-def make_config(dry_run=False, force=False):
+def make_config(dry_run=False, force=False, morning_check=False):
     return bot.Config(
         bot_token="123:test-token",
         chat_id=-100999,
@@ -25,6 +25,7 @@ def make_config(dry_run=False, force=False):
         repo="owner/hadirIn",
         dry_run=dry_run,
         force=force,
+        morning_check=morning_check,
     )
 
 
@@ -730,6 +731,102 @@ class AttendanceBotTests(unittest.TestCase):
             backend2.sent_messages[0],
             [item.format(who="Ilham, Nia") for item in bot.FIRST_REMINDERS],
         )
+
+    def test_late_morning_grace_and_manual_morning_check_flag(self):
+        # Delayed 08:00 trigger arriving at 09:15 WIB must still run inside 07:58-09:30 WIB.
+        backend = FakeBackend(
+            initial_state={
+                "date": "2026-12-17",
+                "offset": 10,
+                "replied": ["Nia"],
+                "last_sent": 1000,
+                "last_slot": 999000,
+                "reminded": True,
+                "thanked": False,
+            }
+        )
+        self._run_with_backend(backend, make_config(), wib(2026, 12, 18, 9, 15))
+        self.assertEqual(len(backend.sent_messages), 1)
+        self.assertIn("Ilham", backend.sent_messages[0])
+        self.assertTrue(backend.state["morning_checked"])
+
+        # MORNING_CHECK=true at 14:00 runs morning check without triggering evening reminder.
+        backend2 = FakeBackend(
+            initial_state={
+                "date": "2026-12-17",
+                "offset": 10,
+                "replied": ["Ilham"],
+                "last_sent": 1000,
+                "last_slot": 999000,
+                "reminded": True,
+                "thanked": False,
+            }
+        )
+        self._run_with_backend(
+            backend2, make_config(morning_check=True), wib(2026, 12, 18, 14, 0)
+        )
+        self.assertEqual(len(backend2.sent_messages), 1)
+        self.assertIn("Nia", backend2.sent_messages[0])
+        self.assertFalse(backend2.state["reminded"])
+
+        # Re-running MORNING_CHECK=true without FORCE=true respects deduplication.
+        self._run_with_backend(
+            backend2, make_config(morning_check=True), wib(2026, 12, 18, 14, 5)
+        )
+        self.assertEqual(len(backend2.sent_messages), 1)
+
+    def test_partial_send_failure_still_persists_state_for_sent_person(self):
+        backend = FakeBackend(
+            initial_state={
+                "date": "2026-12-17",
+                "offset": 10,
+                "replied": [],
+                "last_sent": 1000,
+                "last_slot": 999000,
+                "reminded": True,
+                "thanked": False,
+            }
+        )
+        original_telegram = backend.telegram
+        send_count = 0
+
+        def flaky_telegram(cfg, method, params=None):
+            nonlocal send_count
+            if method == "sendMessage":
+                send_count += 1
+                if send_count == 2:
+                    raise RuntimeError("Telegram sendMessage failed: 502 Bad Gateway")
+            return original_telegram(cfg, method, params)
+
+        with (
+            mock.patch.object(bot, "read_state", side_effect=backend.read_state),
+            mock.patch.object(bot, "write_state", side_effect=backend.write_state),
+            mock.patch.object(bot, "telegram", side_effect=flaky_telegram),
+            redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaises(RuntimeError):
+                bot.run(
+                    make_config(),
+                    now=wib(2026, 12, 18, 8, 0),
+                    holiday_path=self.holiday_path,
+                    nia_off_path=self.nia_off_path,
+                )
+
+        # Ilham succeeded and was saved; morning_checked remains False so Nia retries next run.
+        self.assertEqual(len(backend.sent_messages), 1)
+        self.assertIn("Ilham", backend.sent_messages[0])
+        self.assertEqual(backend.state["missed_notified"], {"Ilham": "2026-12-17"})
+        self.assertFalse(backend.state["morning_checked"])
+
+        # Recovery run sends only Nia and completes morning_checked.
+        self._run_with_backend(backend, make_config(), wib(2026, 12, 18, 8, 10))
+        self.assertEqual(len(backend.sent_messages), 2)
+        self.assertIn("Nia", backend.sent_messages[1])
+        self.assertEqual(
+            backend.state["missed_notified"],
+            {"Ilham": "2026-12-17", "Nia": "2026-12-17"},
+        )
+        self.assertTrue(backend.state["morning_checked"])
 
 
 if __name__ == "__main__":

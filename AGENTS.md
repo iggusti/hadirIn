@@ -48,15 +48,16 @@ while follow-up reminders are picked randomly per notification.
    - `0 14 * * 1-5` = 21:00 WIB Mon-Fri (final reminder)
 5. GitHub `schedule` events are not reliable here. The recommended trigger is
    cron-job.org calling the `workflow_dispatch` endpoint every 30 minutes.
-6. The bot's morning window is 07:58-08:30 WIB daily (deduplicated via
+6. The bot's morning window is 07:58-09:30 WIB daily (deduplicated via
    `morning_checked` and `missed_notified`, checking Ilham even on weekends or
-   national holidays, and checking Nia only on Nia's workdays). Weekends
-   (Saturday and Sunday) and national holidays skip evening check-ins. The
-   evening window guard prevents sends outside 16:30-21:30 WIB (the 21:00 slot
-   has a grace period for late triggers) unless `FORCE=true`, which also
-   overrides the 30-minute slot guard. `DRY_RUN=true` exercises logic without
-   sending or writing state, and reads Telegram updates without an offset so no
-   reply is acknowledged. Use it for safe tests.
+   national holidays, and checking Nia only on Nia's workdays; overridable via
+   `MORNING_CHECK=true`). Weekends (Saturday and Sunday) and national holidays
+   skip evening check-ins. The evening window guard prevents sends outside
+   16:30-21:30 WIB (the 21:00 slot has a grace period for late triggers) unless
+   `FORCE=true`, which also overrides the 30-minute slot and deduplication
+   guards. `DRY_RUN=true` exercises logic without sending or writing state, and
+   reads Telegram updates without an offset so no reply is acknowledged. Use it
+   for safe tests.
 7. Deduplication is slot-based: at most one reminder per 30-minute slot, and one
    thank-you per day via the `thanked` flag. Anyone still pending must be
    reminded at every new slot; do not revert to a time-based interval.
